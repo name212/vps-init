@@ -1,8 +1,8 @@
-include $(CURDIR)/makefile-common/include.mk.inc
-include $(CURDIR)/run-tests.mk
+include $(CURDIR)/lib-bash/include.mk.full.inc
+
 
 export HELP_LIBRARIES_FIRST = true
-export HELP_LIBRARIES_OUT = $(CURDIR)
+export HELP_LIBRARIES_OUT = $(CURDIR/lib-bash)
 
 run-with-cleanup = $(1) && $(2) || (ret=$$?; $(2) && exit $$ret)
 
