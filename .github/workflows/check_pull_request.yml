@@ -34,8 +34,8 @@ jobs:
       - name: Run rebuild
         env:
           TARGET_NAME: "build/all"
-          FILES_TO_CHECK: "lib.*\\.sh,sync.sh"
-          HAS_DIFF_MSG: "Targets scripts was not rebuild. Please run 'make build/all' and commit"
+          FILES_TO_CHECK: "sync\\.sh"
+          HAS_DIFF_MSG: "Targets scripts was not rebuild. Please run 'make build' and commit"
         run: make common/git/check/has-diff
 
   tests:
