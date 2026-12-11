@@ -19,7 +19,6 @@ tests/keep-files/run: tests/run ## Run vps-init tests with keeping temp test fil
 
 ##@ vps-init. Upgrade submodules
 
-repo/upgrade/common: makefile-common/upgrade/module ## Upgrade makefile-common submodule
 repo/upgrade/lib-bash: lib-bash/upgrade/module ## Upgrade lib-bash submodule
 
 .PHONY: build tests/run tests/keep-files/run repo/upgrade/common repo/upgrade/lib-bash
