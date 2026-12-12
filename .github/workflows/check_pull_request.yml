@@ -7,7 +7,7 @@ on:
       - reopened
 jobs:
   gitignore:
-    name: "Check gitignore updated from makefile-common"
+    name: "Check gitignore updated from lib-bash"
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -33,7 +33,7 @@ jobs:
       - *checkout_step
       - name: Run rebuild
         env:
-          TARGET_NAME: "build/all"
+          TARGET_NAME: "build"
           FILES_TO_CHECK: "sync\\.sh"
           HAS_DIFF_MSG: "Targets scripts was not rebuild. Please run 'make build' and commit"
         run: make common/git/check/has-diff
