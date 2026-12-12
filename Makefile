@@ -1,3 +1,5 @@
+AI_AGENTS_IN_SUBMODULE = $(CURDIR)/lib-bash/makefile-agents
+
 include $(CURDIR)/lib-bash/include.mk.full.inc
 
 export HELP_LIBRARIES_FIRST = true
@@ -20,5 +22,7 @@ tests/keep-files/run: tests/run ## Run vps-init tests with keeping temp test fil
 ##@ vps-init. Upgrade submodules
 
 repo/upgrade/lib-bash: lib-bash/upgrade/module ## Upgrade lib-bash submodule
+
+repo/upgrade/skills: ai/sync ## Upgrade ai skills and dev container
 
 .PHONY: build tests/run tests/keep-files/run repo/upgrade/common repo/upgrade/lib-bash
