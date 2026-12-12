@@ -1,12 +1,28 @@
+.bin/
+.build/
+.release/
+
+silo.jsonc
+.cline/data
+.cline/tmp
+*.db
+*.db-shm
+*.db-wal
+.cline/**/managed.json
+.cline/**/bundle.json
+.env
+.devcontainer/.env
+
+.cline/data
+.cline/tmp
+
+.tmp-ai-sync
+
+*.sync.sh
+
 configs/
 .env*
 
 virtualbox/
-
-*.sync.sh
-
-.bin/
-.build/
-.release/
 
 *.local.conf.env

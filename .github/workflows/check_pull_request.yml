@@ -7,7 +7,7 @@ on:
       - reopened
 jobs:
   gitignore:
-    name: "Check gitignore updated from makefile-common"
+    name: "Check gitignore updated from lib-bash"
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -21,7 +21,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Run check
         env:
-          GITIGNORES_WITH_REQUIRED_RULES: "makefile-common/.gitignore"
+          GITIGNORES_WITH_REQUIRED_RULES: "lib-bash/.gitignore"
         run: make common/git/check/gitignore
 
   rebuild:
@@ -33,9 +33,9 @@ jobs:
       - *checkout_step
       - name: Run rebuild
         env:
-          TARGET_NAME: "build/all"
-          FILES_TO_CHECK: "lib.*\\.sh,sync.sh"
-          HAS_DIFF_MSG: "Targets scripts was not rebuild. Please run 'make build/all' and commit"
+          TARGET_NAME: "build"
+          FILES_TO_CHECK: "sync\\.sh"
+          HAS_DIFF_MSG: "Targets scripts was not rebuild. Please run 'make build' and commit"
         run: make common/git/check/has-diff
 
   tests:
@@ -71,3 +71,21 @@ jobs:
           done
       - name: Run tests
         run: make tests/run
+  tag:
+    name: "Check tag incremented in README"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - *checkout_step
+
+    - name: Get PR labels
+      id: labels
+      uses: joerick/pr-labels-action@0543b277721e852d821c6738d449f2f4dea03d5f #v1.0.9
+    
+    - name: "Check"
+      if: contains(steps.labels.outputs.labels, ' skip-check-tag ') == false
+      env:
+        TAG_COUNT: "2"
+        # ADDITIONAL_README_FILES: ".github/actions/1/README.md=1,.github/actions/1/README.md=5"
+      run: make makefile.inc/readme/check/tag-incremented
