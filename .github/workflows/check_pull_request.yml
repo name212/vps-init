@@ -86,6 +86,6 @@ jobs:
     - name: "Check"
       if: contains(steps.labels.outputs.labels, ' skip-check-tag ') == false
       env:
-        TAG_COUNT: "2"
+        TAG_COUNT: "1"
         # ADDITIONAL_README_FILES: ".github/actions/1/README.md=1,.github/actions/1/README.md=5"
       run: make makefile.inc/readme/check/tag-incremented
