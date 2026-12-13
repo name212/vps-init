@@ -26,3 +26,5 @@ configs/
 virtualbox/
 
 *.local.conf.env
+
+.clinerules
