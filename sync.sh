@@ -7549,6 +7549,782 @@ function main() {
 
 # End lib-bash/src/include/99_base_main.sh
 
+# Start vps-init/src/include/99_phase_base_docker_01_base.sh
+
+# shellcheck disable=SC2034
+CONST_DOCKER_DAEMON_CONF_FILE="/etc/docker/daemon.json"
+
+# Revert docker daemon config to its previous content after a failed restart.
+#
+#   Arguments:
+#     $1 - Previous docker daemon config JSON content.
+#          Required.
+#
+#   Return errors:
+#     1 - Previous content is not valid JSON object or config write failed.
+# shellcheck disable=SC2329
+function __docker_revert_daemon_config() {
+    local old_content="${1:-}"
+    if str_empty "$old_content"; then
+        echo_warn "Old docker daemon content is empty. Skip revert config"
+        return 0
+    fi
+
+    if ! jq -e 'type == "object"' <<<"$old_content" > /dev/null; then
+        echo_warn "Old docker daemon content is invalid JSON object"
+        return 1
+    fi
+
+    if ! printf '%s\n' "$old_content" > "$CONST_DOCKER_DAEMON_CONF_FILE"; then
+        echo_error "Cannot revert docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    echo_info "Reverted docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+    return 0
+}
+
+# Restart the docker daemon service for the configured package manager.
+#
+#   Arguments:
+#     $1 - old docker config content for revert
+#          Optional, if not passed or empty no revert config if fail
+#
+#   Return errors:
+#     1 - Package manager is unsupported or docker daemon restart failed.
+#     255 - Service restart helper rejected the service name.
+# shellcheck disable=SC2329
+function docker_restart_daemon() {
+    local old_content="${1:-}"
+
+    local pkg_manager=""
+    if ! pkg_manager="$(get_package_manager)"; then
+        echo_error "Cannot resolve package manager for docker daemon restart"
+        return 1
+    fi
+
+    local service_name=""
+    if [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APT" ]]; then
+        service_name="docker"
+    elif [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APK" ]]; then
+        service_name="dockerd"
+    else
+        echo_error "Incorrect package manager '$pkg_manager' for docker daemon restart"
+        return 1
+    fi
+
+    local -a revert_args=()
+    if ! str_empty "$old_content"; then
+        revert_args+=("__docker_revert_daemon_config")
+        revert_args+=("$old_content")
+    fi
+
+    if ! restart_service_with_revert "$service_name" "${revert_args[@]}"; then
+        echo_error "Cannot restart docker daemon service '$service_name'"
+        return 1
+    fi
+
+    return 0
+}
+
+# Pull image, tag it as the local image and atomically save its tar.
+#
+#   Arguments:
+#     $1 - Upstream image such as registry:3.1.4.
+#          Required.
+#     $2 - Dest file path.
+#          Required.
+#     $3 - Local tag such as local/registry-proxy:pinned.
+#          Required.
+#     $4 - Temp file path.
+#          Optional. When empty, a temporary filename is generated.
+#
+#   Return errors:
+#     1 - Source image, dest path, or local tag is empty, or pulling, tagging, saving, or moving the image tar failed.
+# shellcheck disable=SC2329
+function docker_tag_and_save_image() {
+    local source_image="${1:-}"
+    local dest_path="${2:-}"
+    local local_tag="${3:-}"
+    local temp_file="${4:-}"
+
+    if str_empty "$source_image"; then
+        echo_error "Docker image for save is empty"
+        return 1
+    fi
+
+    if str_empty "$dest_path"; then
+        echo_error "Dest path for save image '$source_image' is empty"
+        return 1
+    fi
+
+    if str_empty "$local_tag"; then
+        echo_error "Local tag for save image '$source_image' is empty"
+        return 1
+    fi
+
+    if str_empty "$temp_file"; then
+        if ! temp_file="$(get_tmp_file_name "docker-img-tag")"; then
+            echo_error "Temp file was not passed and not get tmp file name for save '$source_image'"
+            return 1
+        fi
+    fi
+
+    if ! docker pull "$source_image"; then
+        echo_warn "Cannot pull docker image '$source_image' for save."
+        return 1
+    fi
+
+    if ! docker tag "$source_image" "$local_tag"; then
+        echo_error "Cannot tag '$source_image' as '$local_tag'"
+        return 1
+    fi
+
+    if ! rm -f "$temp_file"; then
+        echo_error "Cannot remove temporary image tar '$temp_file'"
+        return 1
+    fi
+
+    if ! docker save -o "$temp_file" "$local_tag"; then
+        echo_error "Cannot save image '$source_image' ($local_tag) to '$temp_file'"
+        rm -f "$temp_file" || true
+        return 1
+    fi
+
+    if ! mv "$temp_file" "$dest_path"; then
+        echo_error "Cannot replace docker image tar '$dest_path'"
+        rm -f "$temp_file" || true
+        return 1
+    fi
+
+    echo_info "Docker image '$source_image' tar saved to '$dest_path'"
+    return 0
+}
+
+# Check whether the container exists.
+#
+#   Arguments:
+#     $1 - container name.
+#          Required
+#
+#   Return errors:
+#     1 - Container does not exist or docker inspect failed.
+# shellcheck disable=SC2329
+function docker_container_exists() {
+    if docker container inspect "${1:-}" > /dev/null 2>&1; then
+        return 0
+    fi
+
+    return 1
+}
+
+# Compare a remote Docker image's config SHA256 against a local image's ID (.Id).
+# Works for both `docker pull` and `docker load` images without pulling layers.
+#
+#   Arguments:
+#     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest").
+#          Required.
+#     $2 - Local image reference (e.g., "local/registry-proxy:pinned").
+#          Required.
+#
+#   Return errors:
+#     1 - Config digests do not match, local image is absent, or platform not found in manifest.
+#     255 - Invalid arguments, Docker command failure, or manifest parsing failure.
+# shellcheck disable=SC2329
+function docker_check_image_sha_equal() {
+    local remote_image="${1:-}"
+    local local_image="${2:-}"
+
+    if str_empty "$remote_image"; then
+        echo_error "Remote image not passed"
+        return 255
+    fi
+
+    if str_empty "$local_image"; then
+        echo_error "Local image not passed"
+        return 255
+    fi
+
+    local local_info=""
+    local local_id=""
+    local local_os=""
+    local local_arch=""
+    local local_variant=""
+    if ! local_info="$(docker image inspect "$local_image" \
+        --format '{{.Id}}|{{.Os}}|{{.Architecture}}|{{.Variant}}' 2>&1)"; then
+        echo_warn "local image '$local_image' not found"
+        return 1
+    fi
+
+    IFS='|' read -r local_id local_os local_arch local_variant <<< "$local_info"
+    if [[ -z "$local_id" ]]; then
+        echo_error "Local image '${local_image}' returned an empty ID"
+        return 255
+    fi
+
+    local manifest remote_config
+    if ! manifest="$(docker manifest inspect "$remote_image" 2>&1)"; then
+        echo_error "Failed to inspect remote manifest '${remote_image}': ${manifest}"
+        return 255
+    fi
+
+    # Case 1: Single-architecture image manifest
+    if ! remote_config="$(jq -r '.config.digest // empty' <<< "$manifest" 2>/dev/null)"; then
+        echo_error "Failed to parse manifest JSON for '${remote_image}'"
+        return 255
+    fi
+
+    if [[ -n "$remote_config" ]]; then
+        [[ "$local_id" == "$remote_config" ]]
+        return $?
+    fi
+
+    # Case 2: Multi-architecture manifest list / OCI index
+    local platform_digest
+    if ! platform_digest="$(jq -r \
+        --arg os "$local_os" \
+        --arg arch "$local_arch" \
+        --arg variant "$local_variant" '
+            .manifests[]?
+            | select(
+                .platform.os == $os
+                and .platform.architecture == $arch
+                and ((.platform.variant // "") == $variant or $variant == "")
+            )
+            | .digest
+        ' <<< "$manifest" 2>/dev/null | head -n1)"; then
+        echo_error "Failed to parse multi-arch manifest list for '${remote_image}'"
+        return 255
+    fi
+
+    if [[ -z "$platform_digest" ]]; then
+        return 1
+    fi
+
+    # Strip tag/digest safely even when registry includes a port (e.g., host:5000/repo:tag)
+    local remote_repo="$remote_image"
+    remote_repo="${remote_repo%@*}"
+    if [[ "${remote_repo##*/}" == *:* ]]; then
+        remote_repo="${remote_repo%:*}"
+    fi
+
+    local platform_manifest
+    if ! platform_manifest="$(docker manifest inspect "${remote_repo}@${platform_digest}" 2>&1)"; then
+        echo_error "Failed to inspect platform manifest '${remote_repo}@${platform_digest}': ${platform_manifest}"
+        return 255
+    fi
+
+    if ! remote_config="$(jq -r '.config.digest // empty' <<< "$platform_manifest" 2>/dev/null)"; then
+        echo_error "Failed to parse platform manifest JSON for '${remote_repo}@${platform_digest}'"
+        return 255
+    fi
+
+    if [[ -z "$remote_config" ]]; then
+        echo_error "Empty config digest in platform manifest for '${remote_repo}@${platform_digest}'"
+        return 255
+    fi
+
+    [[ "$local_id" == "$remote_config" ]]
+    return $?
+}
+
+# End vps-init/src/include/99_phase_base_docker_01_base.sh
+
+# Start vps-init/src/include/99_phase_base_docker_02_daemon_conf.sh
+
+# Read docker daemon JSON config and validate that it is a JSON object.
+# Returns "{}" when the config file is missing or empty.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Config file cannot be read, is not valid JSON, or is not a JSON object.
+# shellcheck disable=SC2329
+function docker_daemon_conf_read() {
+    if ! is_file_path_exists "$CONST_DOCKER_DAEMON_CONF_FILE"; then
+        echo -n "{}"
+        return 0
+    fi
+
+    local content=""
+    if ! content="$(cat "$CONST_DOCKER_DAEMON_CONF_FILE")"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_empty "$content"; then
+        echo -n "{}"
+        return 0
+    fi
+
+    local content_type=""
+    if ! content_type="$(jq -r 'type' <<<"$content")"; then
+        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is not valid JSON"
+        return 1
+    fi
+
+    if ! str_eq "$content_type" "object"; then
+        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' must be a JSON object"
+        return 1
+    fi
+
+    echo -n "$content"
+    return 0
+}
+
+# Check whether the docker daemon registry-mirrors array contains the proxy mirror URL.
+#
+#   Arguments:
+#     $1 - Docker daemon config JSON content.
+#          Required.
+#     $2 - Mirror url.
+#          Required.
+#
+#   Return errors:
+#     1 - Proxy mirror URL is not present in the registry-mirrors array.
+#     255 - Content is empty or is not valid JSON.
+# shellcheck disable=SC2329
+function docker_daemon_conf_has_proxy_mirror() {
+    local content="${1:-}"
+    local mirror_url="${2:-}"
+
+    if str_empty "$content"; then
+        echo_error "Docker daemon config content is empty"
+        return 255
+    fi
+
+    if str_empty "$mirror_url"; then
+        echo_error "Mirror for check not passed"
+        return 255
+    fi
+
+    local jq_ret="0"
+    if jq -e --arg url "$mirror_url" '
+        if (.["registry-mirrors"] | type) == "array" then
+            (.["registry-mirrors"] | index($url)) != null
+        else
+            false
+        end
+    ' <<<"$content" > /dev/null; then
+        return 0
+    else
+        jq_ret="$?"
+    fi
+
+    if num_eq "$jq_ret" "1"; then
+        return 1
+    fi
+
+    echo_error "Cannot parse docker daemon config JSON"
+    return 255
+}
+
+# Atomically sync docker daemon config content and restart the daemon when it changes.
+#
+#   Arguments:
+#     $1 - New docker daemon config JSON content.
+#          Required.
+#     $2 - Old docker daemon config JSON content for revert.
+#          Required.
+#     $3 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config content is empty, sync failed, or docker daemon restart failed.
+# shellcheck disable=SC2329
+function docker_daemon_conf_apply_content() {
+    local content="${1:-}"
+    local old_content="${2:-}"
+    local not_ask="${3:-false}"
+
+    if str_empty "$content"; then
+        echo_error "Docker daemon config content is empty"
+        return 1
+    fi
+
+    local sync_ret="0"
+    if sync_file_content_with_diff_ret_code "$content" "$CONST_DOCKER_DAEMON_CONF_FILE" "Docker daemon config" "$not_ask"; then
+        sync_ret="0"
+    else
+        sync_ret="$?"
+    fi
+
+    if num_eq "$sync_ret" "0"; then
+        echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is up to date"
+        return 0
+    fi
+
+    if ! num_eq "$sync_ret" "1"; then
+        echo_error "Cannot sync docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' updated. Restart docker daemon..."
+    if ! docker_restart_daemon "$old_content"; then
+        echo_error "Cannot restart docker daemon after config update"
+        return 1
+    fi
+
+    return 0
+}
+
+# Ensure the proxy mirror URL is present in docker daemon registry-mirrors.
+#
+#   Arguments:
+#     $1 - Mirror url.
+#          Required.
+#     $2 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config read, mirror addition, sync, or daemon restart failed.
+#     255 - Mirror URL is empty or docker daemon config is invalid JSON.
+# shellcheck disable=SC2329
+function docker_daemon_conf_ensure_proxy_mirror() {
+    local mirror_url="${1:-}"
+    local not_ask="${2:-false}"
+
+    if str_empty "$mirror_url"; then
+        echo_error "Mirror url for ensure not passed"
+        return 255
+    fi
+
+    local content=""
+    if ! content="$(docker_daemon_conf_read)"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    local has_mirror="false"
+    local has_ret="0"
+    if docker_daemon_conf_has_proxy_mirror "$content" "$mirror_url"; then
+        has_mirror="true"
+    else
+        has_ret="$?"
+    fi
+
+    if num_eq "$has_ret" "255"; then
+        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_eq "$has_mirror" "true"; then
+        echo_info "Docker daemon already configured with registry proxy mirror '$mirror_url'"
+        return 0
+    fi
+
+    local new_content=""
+    if ! new_content="$(jq --arg url "$mirror_url" '
+        if (.["registry-mirrors"] == null) then
+            .["registry-mirrors"] = [$url]
+        elif ((.["registry-mirrors"] | type) == "array") then
+            .["registry-mirrors"] = (.["registry-mirrors"] + [$url])
+        else
+            error("registry-mirrors must be an array")
+        end
+    ' <<<"$content")"; then
+        echo_error "Cannot add registry proxy mirror to '$CONST_DOCKER_DAEMON_CONF_FILE'. 'registry-mirrors' must be a JSON array"
+        return 1
+    fi
+
+    if ! docker_daemon_conf_apply_content "$new_content" "$content" "$not_ask"; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Remove the proxy mirror URL from docker daemon registry-mirrors when present.
+#
+#   Arguments:
+#     $1 - Mirror url.
+#          Required.
+#     $2 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config read, mirror removal, sync, or daemon restart failed.
+#     255 - Mirror URL is empty or docker daemon config is invalid JSON.
+# shellcheck disable=SC2329
+function docker_daemon_conf_remove_proxy_mirror() {
+    local mirror_url="${1:-}"
+    local not_ask="${2:-false}"
+
+    if str_empty "$mirror_url"; then
+        echo_error "Mirror url for remove not passed"
+        return 255
+    fi
+
+    local content=""
+    if ! content="$(docker_daemon_conf_read)"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    local has_mirror="false"
+    local has_ret="0"
+    if docker_daemon_conf_has_proxy_mirror "$content" "$mirror_url"; then
+        has_mirror="true"
+    else
+        has_ret="$?"
+    fi
+
+    if num_eq "$has_ret" "255"; then
+        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_eq "$has_mirror" "false"; then
+        echo_info "Docker daemon is not configured with registry proxy mirror '$mirror_url'"
+        return 0
+    fi
+
+    local new_content=""
+    if ! new_content="$(jq --arg url "$mirror_url" '
+        .["registry-mirrors"] |= map(select(. != $url))
+    ' <<<"$content")"; then
+        echo_error "Cannot remove registry proxy mirror from '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if ! docker_daemon_conf_apply_content "$new_content" "$content" "$not_ask"; then
+        return 1
+    fi
+
+    return 0
+}
+
+# End vps-init/src/include/99_phase_base_docker_02_daemon_conf.sh
+
+# Start vps-init/src/include/99_phase_base_docker_03_registry_proxy.sh
+
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_DIR="/srv/docker-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_STORE_DIR="/srv/docker-proxy/store"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE="/srv/docker-proxy/.tmp-image.tar"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE="/srv/docker-proxy/image.tar"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT="/srv/docker-proxy/start.sh"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME="registry-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE="local/registry-proxy:pinned"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT="5000"
+CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}"
+
+# Create registry proxy directories and set root:root ownership with mode 700.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Directory creation or permission update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_prepare_dirs() {
+    local -a proxy_dirs=(
+        "$CONST_DOCKER_REGISTRY_PROXY_DIR"
+        "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"
+    )
+    local proxy_dir=""
+
+    for proxy_dir in "${proxy_dirs[@]}"; do
+        if ! mkdir -p "$proxy_dir"; then
+            echo_error "Cannot create docker registry proxy directory '$proxy_dir'"
+            return 1
+        fi
+
+        if ! set_only_root_perm_for_path "$proxy_dir"; then
+            echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$proxy_dir'"
+            return 1
+        fi
+    done
+
+    return 0
+}
+
+# Write the executable registry proxy start script and set root:root mode 700.
+#
+#   Arguments:
+#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Start script sync or permission update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_sync_start_script() {
+    local not_ask="${1:-false}"
+
+    local script_content=""
+    script_content="$(
+        printf '%s%s\n\n%s%s\n\n' \
+            '#!' '/usr/bin/env bash' \
+            'se' 't -Eeuo pipefail'
+        cat <<__DOCKER_REGISTRY_PROXY_START_SCRIPT__
+image_file="$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE"
+image_tag="$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"
+container_name="$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"
+
+if [ -f "\$image_file" ] && ! docker image inspect "\$image_tag" >/dev/null 2>&1; then
+  if ! docker load -i "\$image_file"; then
+      echo "Cannot load image file \$image_file"
+      exit 1
+  fi
+fi
+
+if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
+  docker run -d \\
+      --name "\$container_name" \\
+      --restart=always \\
+      --pull=never \\
+      -p 127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}:5000 \\
+      -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
+      -e REGISTRY_PROXY_REMOTEURL=https://docker.io \\
+      -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
+      "\$image_tag"
+  exit \$?
+fi
+__DOCKER_REGISTRY_PROXY_START_SCRIPT__
+)"
+
+    if ! sync_file_content "$script_content" "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "Docker registry proxy start script" "$not_ask"; then
+        echo_error "Cannot sync docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
+        return 1
+    fi
+
+    if ! set_path_perm_with_owner "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "700" "root:root"; then
+        echo_error "Cannot set root:root mode 700 on docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
+        return 1
+    fi
+
+    return 0
+}
+
+# Pull the requested registry image, save it, write the start script, and start the container.
+# On pull failure logs a warning and skips proxy image/container changes without removing
+# any existing container.
+#
+#   Arguments:
+#     $1 - Upstream registry image such as registry:3.1.4.
+#          Required.
+#     $2 - Skip image pull/save. Pass "true" to skip image sync.
+#          Optional. Default: "false"
+#     $3 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Proxy directories, image tar, start script, old container removal, or start failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_pull_and_install() {
+    local source_image="${1:-}"
+    local skip_sync_image="${2:-false}"
+    local not_ask="${3:-false}"
+
+    if str_empty "$source_image"; then
+        echo_error "Docker registry proxy image tag is empty"
+        return 1
+    fi
+
+    if ! docker_registry_proxy_prepare_dirs; then
+        return 1
+    fi
+
+    if [[ "$skip_sync_image" != "true" ]]; then
+        echo_info "Pull and save docker registry proxy image '$source_image'..."
+
+        if ! docker_tag_and_save_image "$source_image" "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE" "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE"; then
+            return 1
+        fi
+    fi
+
+    if ! docker_registry_proxy_sync_start_script "$not_ask"; then
+        return 1
+    fi
+
+    if docker_container_exists "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"; then
+        echo_info "Remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'..."
+        if ! docker container rm -f "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"; then
+            echo_error "Cannot remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
+            return 1
+        fi
+    fi
+
+    echo_info "Run docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'..."
+    if ! "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT"; then
+        echo_error "Docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT' failed"
+        return 1
+    fi
+
+    return 0
+}
+
+# Apply registry proxy installation/update and docker daemon mirror configuration.
+# Compares remote image config digest with the local pinned image to decide whether
+# image pull/save is required. Only an exact configure value "true" enables the mirror;
+# unset or any other value removes the proxy mirror from docker daemon config.
+#
+#   Arguments:
+#     $1 - Upstream registry image tag; empty skips container management.
+#          Optional. Default: ""
+#     $2 - Configure flag value; exact "true" enables proxy mirror.
+#          Optional. Default: "false"
+#     $3 - Value returned by parse_not_ask.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Registry proxy installation/update or docker daemon config update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_apply() {
+    local proxy_tag="${1:-}"
+    local configure="${2:-false}"
+    local not_ask="${3:-false}"
+
+    if str_empty "$proxy_tag"; then
+        echo_info "Docker registry proxy tag is not set. Skip registry proxy setup"
+    else
+        echo_info "Docker registry proxy image tag '$proxy_tag' is set"
+
+        local source_image="registry:${proxy_tag}"
+        local skip_sync_image="false"
+
+        if docker_check_image_sha_equal "$source_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
+            echo_info "Docker registry proxy image '$source_image' already in sync with local '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
+            echo_info "Sync start script and restart"
+            skip_sync_image="true"
+        else
+            echo_info "Docker registry proxy image needs update to '$source_image'"
+            skip_sync_image="false"
+        fi
+
+        if ! docker_registry_proxy_pull_and_install "$source_image" "$skip_sync_image" "$not_ask"; then
+            echo_error "Cannot update docker registry proxy container"
+            return 1
+        fi
+    fi
+
+    if str_eq "$configure" "true"; then
+        if ! docker_daemon_conf_ensure_proxy_mirror "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" "$not_ask"; then
+            echo_error "Cannot configure docker daemon registry proxy mirror"
+            return 1
+        fi
+
+        return 0
+    fi
+
+    if ! docker_daemon_conf_remove_proxy_mirror "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" "$not_ask"; then
+        echo_error "Cannot remove docker daemon registry proxy mirror"
+        return 1
+    fi
+
+    return 0
+}
+
+# End vps-init/src/include/99_phase_base_docker_03_registry_proxy.sh
+
 # Start vps-init/src/include/99_phase_base_sshd_01_base.sh
 
 # shellcheck disable=SC2034
@@ -10213,25 +10989,6 @@ CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG="--docker-registry-proxy-configure"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_CONFIGURE_ENV="DOCKER_REGISTRY_CONFIGURE"
 
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_DIR="/srv/docker-proxy"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_STORE_DIR="/srv/docker-proxy/store"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE="/srv/docker-proxy/.tmp-image.tar"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE="/srv/docker-proxy/image.tar"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT="/srv/docker-proxy/start.sh"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME="registry-proxy"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE="local/registry-proxy:pinned"
-# shellcheck disable=SC2034
-CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:5000"
-# shellcheck disable=SC2034
-CONST_DOCKER_DAEMON_CONF_FILE="/etc/docker/daemon.json"
-
 # shellcheck disable=SC2329
 function install_docker_via_apt() {
     local packages=(
@@ -10318,594 +11075,6 @@ function install_docker_via_apk() {
     if ! service_enable_service "dockerd"; then
         echo_error "Cannot enable dockerd"
         return 1
-    fi
-
-    return 0
-}
-
-# Create registry proxy directories and set root:root ownership with mode 700.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Directory creation or permission update failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_prepare_dirs() {
-    local -a proxy_dirs=(
-        "$CONST_DOCKER_REGISTRY_PROXY_DIR"
-        "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"
-    )
-    local proxy_dir=""
-
-    for proxy_dir in "${proxy_dirs[@]}"; do
-        if ! mkdir -p "$proxy_dir"; then
-            echo_error "Cannot create docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
-
-        if ! set_only_root_perm_for_path "$proxy_dir"; then
-            echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
-    done
-
-    return 0
-}
-
-# Tag the pulled registry image as the pinned local image and atomically save its tar.
-#
-#   Arguments:
-#     $1 - Upstream registry image tag such as 3.1.4.
-#          Required.
-#
-#   Return errors:
-#     1 - Image tag is empty, or tagging, saving, or moving the image tar failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_tag_and_save_image() {
-    local image_tag="${1:-}"
-
-    if str_empty "$image_tag"; then
-        echo_error "Docker registry proxy image tag is empty"
-        return 1
-    fi
-
-    local source_image="registry:${image_tag}"
-
-    if ! docker tag "$source_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
-        echo_error "Cannot tag '$source_image' as '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
-        return 1
-    fi
-
-    if ! rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE"; then
-        echo_error "Cannot remove temporary image tar '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE'"
-        return 1
-    fi
-
-    if ! docker save -o "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
-        echo_error "Cannot save docker registry proxy image to '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE'"
-        rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" || true
-        return 1
-    fi
-
-    if ! mv "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE"; then
-        echo_error "Cannot replace docker registry proxy image tar '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE'"
-        rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" || true
-        return 1
-    fi
-
-    echo_info "Docker registry proxy image tar saved to '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE'"
-    return 0
-}
-
-# Write the executable registry proxy start script and set root:root mode 700.
-#
-#   Arguments:
-#     $1 - Value returned by parse_not_ask used by sync_file_content.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Start script sync or permission update failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_sync_start_script() {
-    local not_ask="${1:-false}"
-
-    local script_content=""
-    script_content="$(cat <<'__DOCKER_REGISTRY_PROXY_START_SCRIPT__'
-
-
-image_file="/srv/docker-proxy/image.tar"
-image_tag="local/registry-proxy:pinned"
-container_name="registry-proxy"
-if [ -f "$image_file" ] && ! docker image inspect "$image_tag" >/dev/null 2>&1; then
-  if ! docker load -i "$image_file"; then
-      echo "Cannot load image file $image_file"
-      exit 1
-  fi
-fi
-if ! docker container inspect "$container_name" >/dev/null 2>&1; then
-  docker run -d \
-      --name "$container_name" \
-      --restart=always \
-      --pull=never \
-      -p 127.0.0.1:5000:5000 \
-      -v /srv/docker-proxy/store:/var/lib/registry \
-      -e REGISTRY_PROXY_REMOTEURL=https://docker.io \
-      -e REGISTRY_STORAGE_DELETE_ENABLED=true \
-      "$image_tag"
-  exit $?
-fi
-__DOCKER_REGISTRY_PROXY_START_SCRIPT__
-)"
-
-    if ! sync_file_content "$script_content" "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "Docker registry proxy start script" "$not_ask"; then
-        echo_error "Cannot sync docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
-        return 1
-    fi
-
-    if ! set_path_perm_with_owner "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "700" "root:root"; then
-        echo_error "Cannot set root:root mode 700 on docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
-        return 1
-    fi
-
-    return 0
-}
-
-# Check whether the registry proxy container exists.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Container does not exist or docker inspect failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_container_exists() {
-    if docker container inspect "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME" > /dev/null 2>&1; then
-        return 0
-    fi
-
-    return 1
-}
-
-# Check whether the existing registry proxy container runs the requested registry tag.
-# The container runs the pinned local tag, so the container image ID is compared with
-# the local registry:<tag> image ID.
-#
-#   Arguments:
-#     $1 - Expected upstream registry image tag such as 3.1.4.
-#          Required.
-#
-#   Return errors:
-#     1 - Container is absent, image metadata cannot be inspected, container image differs
-#         from the pinned image, local registry:<tag> image is absent, or image IDs differ.
-# shellcheck disable=SC2329
-function docker_registry_proxy_container_matches_tag() {
-    local expected_tag="${1:-}"
-
-    if str_empty "$expected_tag"; then
-        echo_error "Expected docker registry proxy image tag is empty"
-        return 1
-    fi
-
-    if ! docker_registry_proxy_container_exists; then
-        echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' does not exist"
-        return 1
-    fi
-
-    local container_image=""
-    if ! container_image="$(docker container inspect --format '{{.Config.Image}}' "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME")"; then
-        echo_error "Cannot inspect image name of docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
-        return 1
-    fi
-
-    if ! str_eq "$container_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
-        echo_info "Docker registry proxy container image '$container_image' differs from '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
-        return 1
-    fi
-
-    local container_image_id=""
-    if ! container_image_id="$(docker container inspect --format '{{.Image}}' "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME")"; then
-        echo_error "Cannot inspect image id of docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
-        return 1
-    fi
-
-    local expected_image="registry:${expected_tag}"
-    local expected_image_id=""
-    if ! expected_image_id="$(docker image inspect --format '{{.Id}}' "$expected_image" 2>/dev/null)"; then
-        echo_info "Docker registry proxy image '$expected_image' is not present locally"
-        return 1
-    fi
-
-    if ! str_eq "$container_image_id" "$expected_image_id"; then
-        echo_info "Docker registry proxy container image id differs from '$expected_image' image id"
-        return 1
-    fi
-
-    return 0
-}
-
-# Pull the requested registry image, save it, write the start script, and start the container.
-# On pull failure logs a warning and skips proxy image/container changes without removing
-# any existing container.
-#
-#   Arguments:
-#     $1 - Upstream registry image tag such as 3.1.4.
-#          Required.
-#     $2 - Value returned by parse_not_ask used by sync_file_content.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Proxy directories, image tar, start script, old container removal, or start failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_pull_and_install() {
-    local image_tag="${1:-}"
-    local not_ask="${2:-false}"
-
-    if str_empty "$image_tag"; then
-        echo_error "Docker registry proxy image tag is empty"
-        return 1
-    fi
-
-    local source_image="registry:${image_tag}"
-    echo_info "Pull docker registry proxy image '$source_image'..."
-
-    if ! docker pull "$source_image"; then
-        echo_warn "Cannot pull docker registry proxy image '$source_image'. Skip registry proxy update"
-        return 0
-    fi
-
-    if ! docker_registry_proxy_prepare_dirs; then
-        return 1
-    fi
-
-    if ! docker_registry_proxy_tag_and_save_image "$image_tag"; then
-        return 1
-    fi
-
-    if ! docker_registry_proxy_sync_start_script "$not_ask"; then
-        return 1
-    fi
-
-    if docker_registry_proxy_container_exists; then
-        echo_info "Remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'..."
-        if ! docker container rm -f "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"; then
-            echo_error "Cannot remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
-            return 1
-        fi
-    fi
-
-    echo_info "Run docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'..."
-    if ! "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT"; then
-        echo_error "Docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT' failed"
-        return 1
-    fi
-
-    return 0
-}
-
-# Read docker daemon JSON config and validate that it is a JSON object.
-# Returns "{}" when the config file is missing or empty.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Config file cannot be read, is not valid JSON, or is not a JSON object.
-# shellcheck disable=SC2329
-function docker_daemon_conf_read() {
-    if ! is_file_path_exists "$CONST_DOCKER_DAEMON_CONF_FILE"; then
-        echo -n "{}"
-        return 0
-    fi
-
-    local content=""
-    if ! content="$(cat "$CONST_DOCKER_DAEMON_CONF_FILE")"; then
-        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    if str_empty "$content"; then
-        echo -n "{}"
-        return 0
-    fi
-
-    local content_type=""
-    if ! content_type="$(jq -r 'type' <<<"$content")"; then
-        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is not valid JSON"
-        return 1
-    fi
-
-    if ! str_eq "$content_type" "object"; then
-        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' must be a JSON object"
-        return 1
-    fi
-
-    echo -n "$content"
-    return 0
-}
-
-# Check whether the docker daemon registry-mirrors array contains the proxy mirror URL.
-#
-#   Arguments:
-#     $1 - Docker daemon config JSON content.
-#          Required.
-#
-#   Return errors:
-#     1 - Proxy mirror URL is not present in the registry-mirrors array.
-#     255 - Content is empty or is not valid JSON.
-# shellcheck disable=SC2329
-function docker_daemon_conf_has_proxy_mirror() {
-    local content="${1:-}"
-
-    if str_empty "$content"; then
-        echo_error "Docker daemon config content is empty"
-        return 255
-    fi
-
-    local jq_ret="0"
-    if jq -e --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
-        if (.["registry-mirrors"] | type) == "array" then
-            (.["registry-mirrors"] | index($url)) != null
-        else
-            false
-        end
-    ' <<<"$content" > /dev/null; then
-        return 0
-    else
-        jq_ret="$?"
-    fi
-
-    if num_eq "$jq_ret" "1"; then
-        return 1
-    fi
-
-    echo_error "Cannot parse docker daemon config JSON"
-    return 255
-}
-
-# Restart the docker daemon service for the configured package manager.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Package manager is unsupported or docker daemon restart failed.
-#     255 - Service restart helper rejected the service name.
-# shellcheck disable=SC2329
-function docker_restart_daemon() {
-    local pkg_manager=""
-    if ! pkg_manager="$(get_package_manager)"; then
-        echo_error "Cannot resolve package manager for docker daemon restart"
-        return 1
-    fi
-
-    local service_name=""
-    if [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APT" ]]; then
-        service_name="docker"
-    elif [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APK" ]]; then
-        service_name="dockerd"
-    else
-        echo_error "Incorrect package manager '$pkg_manager' for docker daemon restart"
-        return 1
-    fi
-
-    if ! restart_service_with_revert "$service_name"; then
-        echo_error "Cannot restart docker daemon service '$service_name'"
-        return 1
-    fi
-
-    return 0
-}
-
-# Atomically sync docker daemon config content and restart the daemon when it changes.
-#
-#   Arguments:
-#     $1 - New docker daemon config JSON content.
-#          Required.
-#     $2 - Value returned by parse_not_ask used by sync_file_content.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Config content is empty, sync failed, or docker daemon restart failed.
-# shellcheck disable=SC2329
-function docker_daemon_conf_apply_content() {
-    local content="${1:-}"
-    local not_ask="${2:-false}"
-
-    if str_empty "$content"; then
-        echo_error "Docker daemon config content is empty"
-        return 1
-    fi
-
-    local sync_ret="0"
-    if sync_file_content_with_diff_ret_code "$content" "$CONST_DOCKER_DAEMON_CONF_FILE" "Docker daemon config" "$not_ask"; then
-        sync_ret="0"
-    else
-        sync_ret="$?"
-    fi
-
-    if num_eq "$sync_ret" "0"; then
-        echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is up to date"
-        return 0
-    fi
-
-    if ! num_eq "$sync_ret" "1"; then
-        echo_error "Cannot sync docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' updated. Restart docker daemon..."
-    if ! docker_restart_daemon; then
-        echo_error "Cannot restart docker daemon after config update"
-        return 1
-    fi
-
-    return 0
-}
-
-# Ensure the proxy mirror URL is present in docker daemon registry-mirrors.
-#
-#   Arguments:
-#     $1 - Value returned by parse_not_ask used by sync_file_content.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Config read, mirror addition, sync, or daemon restart failed.
-# shellcheck disable=SC2329
-function docker_daemon_conf_ensure_proxy_mirror() {
-    local not_ask="${1:-false}"
-
-    local content=""
-    if ! content="$(docker_daemon_conf_read)"; then
-        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    local has_mirror="false"
-    local has_ret="0"
-    if docker_daemon_conf_has_proxy_mirror "$content"; then
-        has_mirror="true"
-    else
-        has_ret="$?"
-    fi
-
-    if num_eq "$has_ret" "255"; then
-        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    if str_eq "$has_mirror" "true"; then
-        echo_info "Docker daemon already configured with registry proxy mirror '$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL'"
-        return 0
-    fi
-
-    local new_content=""
-    if ! new_content="$(jq --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
-        if (.["registry-mirrors"] == null) then
-            .["registry-mirrors"] = [$url]
-        elif ((.["registry-mirrors"] | type) == "array") then
-            .["registry-mirrors"] = (.["registry-mirrors"] + [$url])
-        else
-            error("registry-mirrors must be an array")
-        end
-    ' <<<"$content")"; then
-        echo_error "Cannot add registry proxy mirror to '$CONST_DOCKER_DAEMON_CONF_FILE'. 'registry-mirrors' must be a JSON array"
-        return 1
-    fi
-
-    if ! docker_daemon_conf_apply_content "$new_content" "$not_ask"; then
-        return 1
-    fi
-
-    return 0
-}
-
-# Remove the proxy mirror URL from docker daemon registry-mirrors when present.
-#
-#   Arguments:
-#     $1 - Value returned by parse_not_ask used by sync_file_content.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Config read, mirror removal, sync, or daemon restart failed.
-# shellcheck disable=SC2329
-function docker_daemon_conf_remove_proxy_mirror() {
-    local not_ask="${1:-false}"
-
-    local content=""
-    if ! content="$(docker_daemon_conf_read)"; then
-        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    local has_mirror="false"
-    local has_ret="0"
-    if docker_daemon_conf_has_proxy_mirror "$content"; then
-        has_mirror="true"
-    else
-        has_ret="$?"
-    fi
-
-    if num_eq "$has_ret" "255"; then
-        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    if str_eq "$has_mirror" "false"; then
-        echo_info "Docker daemon is not configured with registry proxy mirror '$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL'"
-        return 0
-    fi
-
-    local new_content=""
-    if ! new_content="$(jq --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
-        .["registry-mirrors"] |= map(select(. != $url))
-    ' <<<"$content")"; then
-        echo_error "Cannot remove registry proxy mirror from '$CONST_DOCKER_DAEMON_CONF_FILE'"
-        return 1
-    fi
-
-    if ! docker_daemon_conf_apply_content "$new_content" "$not_ask"; then
-        return 1
-    fi
-
-    return 0
-}
-
-# Apply registry proxy installation/update and docker daemon mirror configuration.
-# Existing container tags are compared by image ID because the container runs the pinned
-# local image tag. Only an exact configure value "true" enables the mirror; unset or any
-# other value removes the proxy mirror from docker daemon config.
-#
-#   Arguments:
-#     $1 - Upstream registry image tag; empty skips container management.
-#          Optional. Default: ""
-#     $2 - Configure flag value; exact "true" enables proxy mirror.
-#          Optional. Default: "false"
-#     $3 - Value returned by parse_not_ask.
-#          Optional. Default: "false"
-#
-#   Return errors:
-#     1 - Registry proxy installation/update or docker daemon config update failed.
-# shellcheck disable=SC2329
-function docker_registry_proxy_apply() {
-    local proxy_tag="${1:-}"
-    local configure="${2:-false}"
-    local not_ask="${3:-false}"
-
-    if str_empty "$proxy_tag"; then
-        echo_info "Docker registry proxy tag is not set. Skip registry proxy setup"
-    else
-        echo_info "Docker registry proxy image tag '$proxy_tag' is set"
-
-        if docker_registry_proxy_container_exists; then
-            if docker_registry_proxy_container_matches_tag "$proxy_tag"; then
-                echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' already runs 'registry:${proxy_tag}'"
-            else
-                echo_info "Docker registry proxy container needs update to 'registry:${proxy_tag}'"
-                if ! docker_registry_proxy_pull_and_install "$proxy_tag" "$not_ask"; then
-                    echo_error "Cannot update docker registry proxy container"
-                    return 1
-                fi
-            fi
-        else
-            echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' not found. Install..."
-            if ! docker_registry_proxy_pull_and_install "$proxy_tag" "$not_ask"; then
-                echo_error "Cannot install docker registry proxy container"
-                return 1
-            fi
-        fi
-    fi
-
-    if str_eq "$configure" "true"; then
-        if ! docker_daemon_conf_ensure_proxy_mirror "$not_ask"; then
-            echo_error "Cannot configure docker daemon registry proxy mirror"
-            return 1
-        fi
-    else
-        if ! docker_daemon_conf_remove_proxy_mirror "$not_ask"; then
-            echo_error "Cannot remove docker daemon registry proxy mirror"
-            return 1
-        fi
     fi
 
     return 0

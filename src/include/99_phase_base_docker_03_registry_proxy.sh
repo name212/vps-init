@@ -63,11 +63,11 @@ function docker_registry_proxy_sync_start_script() {
     local not_ask="${1:-false}"
 
     local script_content=""
-    script_content="$(cat <<__DOCKER_REGISTRY_PROXY_START_SCRIPT__
-#!/usr/bin/env bash
-
-set -Eeuo pipefail
-
+    script_content="$(
+        printf '%s%s\n\n%s%s\n\n' \
+            '#!' '/usr/bin/env bash' \
+            'se' 't -Eeuo pipefail'
+        cat <<__DOCKER_REGISTRY_PROXY_START_SCRIPT__
 image_file="$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE"
 image_tag="$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"
 container_name="$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"
@@ -80,7 +80,7 @@ if [ -f "\$image_file" ] && ! docker image inspect "\$image_tag" >/dev/null 2>&1
 fi
 
 if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
-  docker run -d \
+  docker run -d \\
       --name "\$container_name" \\
       --restart=always \\
       --pull=never \\
@@ -89,7 +89,7 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       -e REGISTRY_PROXY_REMOTEURL=https://docker.io \\
       -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
       "\$image_tag"
-  exit $?
+  exit \$?
 fi
 __DOCKER_REGISTRY_PROXY_START_SCRIPT__
 )"
@@ -112,11 +112,11 @@ __DOCKER_REGISTRY_PROXY_START_SCRIPT__
 # any existing container.
 #
 #   Arguments:
-#     $1 - Upstream registry image such as reqistry:3.1.4.
+#     $1 - Upstream registry image such as registry:3.1.4.
 #          Required.
-#     $2 - Skip pull image. Pass 'true' for skil.
+#     $2 - Skip image pull/save. Pass "true" to skip image sync.
 #          Optional. Default: "false"
-#     $2 - Value returned by parse_not_ask used by sync_file_content.
+#     $3 - Value returned by parse_not_ask used by sync_file_content.
 #          Optional. Default: "false"
 #
 #   Return errors:
@@ -166,9 +166,9 @@ function docker_registry_proxy_pull_and_install() {
 }
 
 # Apply registry proxy installation/update and docker daemon mirror configuration.
-# Existing container tags are compared by image ID because the container runs the pinned
-# local image tag. Only an exact configure value "true" enables the mirror; unset or any
-# other value removes the proxy mirror from docker daemon config.
+# Compares remote image config digest with the local pinned image to decide whether
+# image pull/save is required. Only an exact configure value "true" enables the mirror;
+# unset or any other value removes the proxy mirror from docker daemon config.
 #
 #   Arguments:
 #     $1 - Upstream registry image tag; empty skips container management.
@@ -186,25 +186,24 @@ function docker_registry_proxy_apply() {
     local configure="${2:-false}"
     local not_ask="${3:-false}"
 
-    local source_image="registry:${proxy_tag}"
-
     if str_empty "$proxy_tag"; then
         echo_info "Docker registry proxy tag is not set. Skip registry proxy setup"
     else
         echo_info "Docker registry proxy image tag '$proxy_tag' is set"
 
-        local pull_image="false"
+        local source_image="registry:${proxy_tag}"
+        local skip_sync_image="false"
 
         if docker_check_image_sha_equal "$source_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
-            echo_info "Docker registry proxy image '$source_image' already sync with local '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
+            echo_info "Docker registry proxy image '$source_image' already in sync with local '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
             echo_info "Sync start script and restart"
-            pull_image="false"
+            skip_sync_image="true"
         else
-            echo_info "Docker registry proxy container needs update to 'registry:${proxy_tag}'"
-            pull_image="true"
+            echo_info "Docker registry proxy image needs update to '$source_image'"
+            skip_sync_image="false"
         fi
 
-        if ! docker_registry_proxy_pull_and_install "$source_image" "$pull_image" "$not_ask"; then
+        if ! docker_registry_proxy_pull_and_install "$source_image" "$skip_sync_image" "$not_ask"; then
             echo_error "Cannot update docker registry proxy container"
             return 1
         fi

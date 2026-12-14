@@ -5,19 +5,34 @@ set -Eeuo pipefail
 # shellcheck disable=SC2034
 CONST_DOCKER_DAEMON_CONF_FILE="/etc/docker/daemon.json"
 
+# Revert docker daemon config to its previous content after a failed restart.
+#
+#   Arguments:
+#     $1 - Previous docker daemon config JSON content.
+#          Required.
+#
+#   Return errors:
+#     1 - Previous content is not valid JSON object or config write failed.
+# shellcheck disable=SC2329
 function __docker_revert_daemon_config() {
     local old_content="${1:-}"
     if str_empty "$old_content"; then
         echo_warn "Old docker daemon content is empty. Skip revert config"
         return 0
-    else
-        if ! yaml_check_valid "$old_content"; then
-            echo_warn "Old docker daemon content is invalid JSON."
-            return 1
-        fi
     fi
 
-    echo "$old_cotent" > "$CONST_DOCKER_DAEMON_CONF_FILE"
+    if ! jq -e 'type == "object"' <<<"$old_content" > /dev/null; then
+        echo_warn "Old docker daemon content is invalid JSON object"
+        return 1
+    fi
+
+    if ! printf '%s\n' "$old_content" > "$CONST_DOCKER_DAEMON_CONF_FILE"; then
+        echo_error "Cannot revert docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    echo_info "Reverted docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+    return 0
 }
 
 # Restart the docker daemon service for the configured package manager.
@@ -52,7 +67,7 @@ function docker_restart_daemon() {
     local -a revert_args=()
     if ! str_empty "$old_content"; then
         revert_args+=("__docker_revert_daemon_config")
-        revert_args+=("$old_config")
+        revert_args+=("$old_content")
     fi
 
     if ! restart_service_with_revert "$service_name" "${revert_args[@]}"; then
@@ -63,20 +78,20 @@ function docker_restart_daemon() {
     return 0
 }
 
-# Pul image, tag the pulled image as the pinned local image and atomically save its tar.
+# Pull image, tag it as the local image and atomically save its tar.
 #
 #   Arguments:
 #     $1 - Upstream image such as registry:3.1.4.
 #          Required.
 #     $2 - Dest file path.
 #          Required.
-#     $3 - Local tag such local/registry:pinned.
+#     $3 - Local tag such as local/registry-proxy:pinned.
 #          Required.
 #     $4 - Temp file path.
-#          Optional.
+#          Optional. When empty, a temporary filename is generated.
 #
 #   Return errors:
-#     1 - Image tag is empty, or tagging, saving, or moving the image tar failed.
+#     1 - Source image, dest path, or local tag is empty, or pulling, tagging, saving, or moving the image tar failed.
 # shellcheck disable=SC2329
 function docker_tag_and_save_image() {
     local source_image="${1:-}"
@@ -84,7 +99,7 @@ function docker_tag_and_save_image() {
     local local_tag="${3:-}"
     local temp_file="${4:-}"
 
-    if str_empty "$image_tag"; then
+    if str_empty "$source_image"; then
         echo_error "Docker image for save is empty"
         return 1
     fi
@@ -128,8 +143,8 @@ function docker_tag_and_save_image() {
     fi
 
     if ! mv "$temp_file" "$dest_path"; then
-        echo_error "Cannot replace docker registry proxy image tar '$dest_path'"
-        rm -f "$dest_path" || true
+        echo_error "Cannot replace docker image tar '$dest_path'"
+        rm -f "$temp_file" || true
         return 1
     fi
 
@@ -158,33 +173,36 @@ function docker_container_exists() {
 # Works for both `docker pull` and `docker load` images without pulling layers.
 #
 #   Arguments:
-#     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest")
-#          Required
-#     $2 - Local image reference (e.g., "local/registry-proxy:pinned")
-#          Required
+#     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest").
+#          Required.
+#     $2 - Local image reference (e.g., "local/registry-proxy:pinned").
+#          Required.
 #
-#   Returns:
-#     0   - Remote and local config digests match
-#     1   - Config digests do not match (or platform not found in manifest)
-#     255 - Docker command or manifest parsing failed
+#   Return errors:
+#     1 - Config digests do not match, local image is absent, or platform not found in manifest.
+#     255 - Invalid arguments, Docker command failure, or manifest parsing failure.
+# shellcheck disable=SC2329
 function docker_check_image_sha_equal() {
     local remote_image="${1:-}"
     local local_image="${2:-}"
 
     if str_empty "$remote_image"; then
-        echo_error "remote image not passed"
-        return 1
+        echo_error "Remote image not passed"
+        return 255
     fi
 
     if str_empty "$local_image"; then
-        echo_error "local image not passed"
-        return 1
+        echo_error "Local image not passed"
+        return 255
     fi
 
-    local local_info local_id local_os local_arch local_variant
+    local local_info=""
+    local local_id=""
+    local local_os=""
+    local local_arch=""
+    local local_variant=""
     if ! local_info="$(docker image inspect "$local_image" \
-        --format '{{.Id}}|{{.Os}}|{{.Architecture}}|{{.Variant}}' 2>&1)"; \
-    then
+        --format '{{.Id}}|{{.Os}}|{{.Architecture}}|{{.Variant}}' 2>&1)"; then
         echo_warn "local image '$local_image' not found"
         return 1
     fi

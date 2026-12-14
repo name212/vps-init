@@ -57,20 +57,20 @@ function docker_daemon_conf_read() {
 # shellcheck disable=SC2329
 function docker_daemon_conf_has_proxy_mirror() {
     local content="${1:-}"
-    local miror_url="${2:-}"
+    local mirror_url="${2:-}"
 
     if str_empty "$content"; then
         echo_error "Docker daemon config content is empty"
         return 255
     fi
 
-    if str_empty "$miror_url"; then
+    if str_empty "$mirror_url"; then
         echo_error "Mirror for check not passed"
         return 255
     fi
 
     local jq_ret="0"
-    if jq -e --arg url "$miror_url" '
+    if jq -e --arg url "$mirror_url" '
         if (.["registry-mirrors"] | type) == "array" then
             (.["registry-mirrors"] | index($url)) != null
         else
@@ -142,19 +142,20 @@ function docker_daemon_conf_apply_content() {
 # Ensure the proxy mirror URL is present in docker daemon registry-mirrors.
 #
 #   Arguments:
-#     $1 - Mirror url
+#     $1 - Mirror url.
 #          Required.
 #     $2 - Value returned by parse_not_ask used by sync_file_content.
 #          Optional. Default: "false"
 #
 #   Return errors:
 #     1 - Config read, mirror addition, sync, or daemon restart failed.
+#     255 - Mirror URL is empty or docker daemon config is invalid JSON.
 # shellcheck disable=SC2329
 function docker_daemon_conf_ensure_proxy_mirror() {
     local mirror_url="${1:-}"
     local not_ask="${2:-false}"
 
-    if str_empty "$miror_url"; then
+    if str_empty "$mirror_url"; then
         echo_error "Mirror url for ensure not passed"
         return 255
     fi
@@ -207,17 +208,20 @@ function docker_daemon_conf_ensure_proxy_mirror() {
 # Remove the proxy mirror URL from docker daemon registry-mirrors when present.
 #
 #   Arguments:
-#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#     $1 - Mirror url.
+#          Required.
+#     $2 - Value returned by parse_not_ask used by sync_file_content.
 #          Optional. Default: "false"
 #
 #   Return errors:
 #     1 - Config read, mirror removal, sync, or daemon restart failed.
+#     255 - Mirror URL is empty or docker daemon config is invalid JSON.
 # shellcheck disable=SC2329
 function docker_daemon_conf_remove_proxy_mirror() {
     local mirror_url="${1:-}"
     local not_ask="${2:-false}"
 
-    if str_empty "$miror_url"; then
+    if str_empty "$mirror_url"; then
         echo_error "Mirror url for remove not passed"
         return 255
     fi
@@ -242,15 +246,14 @@ function docker_daemon_conf_remove_proxy_mirror() {
     fi
 
     if str_eq "$has_mirror" "false"; then
-        echo_info "Docker daemon is not configured with registry proxy mirror '$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL'"
+        echo_info "Docker daemon is not configured with registry proxy mirror '$mirror_url'"
         return 0
     fi
 
     local new_content=""
-    if ! new_content="$(jq --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
+    if ! new_content="$(jq --arg url "$mirror_url" '
         .["registry-mirrors"] |= map(select(. != $url))
-    ' <<<"$content")"; \
-    then
+    ' <<<"$content")"; then
         echo_error "Cannot remove registry proxy mirror from '$CONST_DOCKER_DAEMON_CONF_FILE'"
         return 1
     fi
