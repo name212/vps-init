@@ -261,6 +261,8 @@ Installs Docker Engine (`docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-b
 * **Options**:
   * `--docker-install-additional-packages PKGS` (env `DOCKER_ADDITIONAL_PACKAGES`) — Comma-separated list packages string to
       install additional packages for docker (for example `luci-app-dockerman` for OpenWRT).
+  * `--docker-registry-proxy TAG` (env `DOCKER_REGISTRY_PROXY`) — Pull `registry:TAG`, run the `registry-proxy` container from `local/registry-proxy:pinned` on `127.0.0.1:5000`, and keep `/srv/docker-proxy/image.tar` updated.
+  * `--docker-registry-proxy-configure true` (env `DOCKER_REGISTRY_CONFIGURE`) — Add `http://127.0.0.1:5000` to `registry-mirrors` in `/etc/docker/daemon.json` and restart Docker. When unset or not `true`, remove the proxy mirror entry.
 * **Disable**: `DISABLE_DOCKER=true`
 
 ### `08` — `install_additional_pkgs`

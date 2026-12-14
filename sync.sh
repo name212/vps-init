@@ -5510,6 +5510,1021 @@ function jq_get_key_or_empty() {
 
 # End lib-bash/src/include/11_base_jq.sh
 
+# Start lib-bash/src/include/11_base_yaml.sh
+
+# Default transform callback that outputs the value unchanged.
+#
+#   Arguments:
+#     $1 - Input value string.
+#          Optional. Default: ""
+#
+#   Return errors:
+#     0 - Always succeeds.
+# shellcheck disable=SC2329
+function __yaml_no_transform() {
+    local val="${1:-}"
+    echo -n "$val"
+    return 0
+}
+
+# Resolve path to the yq binary and verify it is executable.
+# Outputs the resolved binary path to stdout.
+#
+#   Arguments:
+#     No arguments
+#
+#   Envs:
+#     YQ_BIN=path - Optional custom path or command name for yq binary.
+#                   Default: "yq"
+#
+#   Return errors:
+#     1 - yq binary is not found or not executable.
+# shellcheck disable=SC2329
+function __yq_get_bin() {
+    local yq_cmd="${YQ_BIN:-yq}"
+    local yq_path=""
+
+    if ! yq_path="$(command -v "$yq_cmd" 2> /dev/null)"; then
+        echo_error "yq binary '${yq_cmd}' not found in PATH"
+        return 1
+    fi
+
+    if [ ! -x "$yq_path" ]; then
+        echo_error "yq binary '${yq_path}' is not executable"
+        return 1
+    fi
+
+    echo -n "$yq_path"
+    return 0
+}
+
+# Execute yq against a YAML/JSON content string passed via stdin.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $... - Additional arguments forwarded directly to yq.
+#            Optional.
+#
+#   Envs:
+#     YQ_BIN=path - Optional custom path or command name for yq binary.
+#
+#   Return errors:
+#     [1-254] - yq binary missing or yq command execution failed.
+#     255 - Content argument is missing.
+# shellcheck disable=SC2329
+function __yq_run_content() {
+    if [ "$#" -lt "1" ]; then
+        echo_error "yaml content argument is required"
+        return 255
+    fi
+
+    local content="$1"
+    shift
+
+    local yq_b=""
+    if ! yq_b="$(__yq_get_bin)"; then
+        return 1
+    fi
+
+    local ret_code="0"
+    if printf '%s\n' "$content" | "$yq_b" "$@"; then
+        return 0
+    else
+        ret_code="$?"
+        return "$ret_code"
+    fi
+}
+
+# Execute yq against a YAML/JSON file on disk.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $... - Additional arguments forwarded directly to yq before the file path.
+#            Optional.
+#
+#   Envs:
+#     YQ_BIN=path - Optional custom path or command name for yq binary.
+#
+#   Return errors:
+#     [1-254] - yq binary missing or yq command execution failed.
+#     255 - File path argument is empty.
+# shellcheck disable=SC2329
+function __yq_run_file() {
+    local yaml_file="${1:-}"
+    if [ -z "$yaml_file" ]; then
+        echo_error "yaml file path is empty"
+        return 255
+    fi
+    shift
+
+    local yq_b=""
+    if ! yq_b="$(__yq_get_bin)"; then
+        return 1
+    fi
+
+    local ret_code="0"
+    if "$yq_b" "$@" "$yaml_file"; then
+        return 0
+    else
+        ret_code="$?"
+        return "$ret_code"
+    fi
+}
+
+# Validate that a string contains syntactically valid YAML or JSON.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Description or label used in error log messages.
+#          Optional. Default: ""
+#
+#   Return errors:
+#     1 - Content is not valid YAML/JSON.
+#     255 - Content argument is missing.
+# shellcheck disable=SC2329
+function yaml_check_valid() {
+    if [ "$#" -lt "1" ]; then
+        echo_error "yaml content argument is required"
+        return 255
+    fi
+
+    local content="$1"
+    local desc="${2:-}"
+
+    if ! __yq_run_content "$content" '.' > /dev/null; then
+        echo_error "yaml ${desc} is invalid"
+        return 1
+    fi
+
+    return 0
+}
+
+# Validate that a file exists and contains syntactically valid YAML or JSON.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Allow empty file flag ("true" to treat an empty file as valid).
+#          Optional. Default: ""
+#
+#   Return errors:
+#     1 - File is missing, unexpectedly empty, or contains invalid YAML/JSON.
+#     255 - File path argument is empty.
+# shellcheck disable=SC2329
+function yaml_check_valid_file() {
+    local file_to_check="${1:-}"
+    local can_empty_file="${2:-}"
+
+    if [ -z "$file_to_check" ]; then
+        echo_error "yaml file path is empty"
+        return 255
+    fi
+
+    if [[ "$can_empty_file" == "true" ]]; then
+        if [ ! -f "$file_to_check" ]; then
+            echo_error "yaml file '${file_to_check}' not found"
+            return 1
+        fi
+        if [ ! -s "$file_to_check" ]; then
+            return 0
+        fi
+    else
+        if [ ! -s "$file_to_check" ]; then
+            echo_error "yaml file '${file_to_check}' not found or empty"
+            return 1
+        fi
+    fi
+
+    if ! __yq_run_file "$file_to_check" '.' > /dev/null; then
+        echo_error "yaml file '${file_to_check}' is invalid"
+        return 1
+    fi
+
+    return 0
+}
+
+# Extract a scalar value by key path from a YAML or JSON content string.
+# Outputs the extracted value to stdout (or empty string when OPTIONAL=true and key is missing/null).
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "version", "services.api.image", "items[0].name").
+#          Required.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 and output empty string instead of failing when key is missing or null.
+#
+#   Return errors:
+#     1 - Content is invalid YAML/JSON, key is missing/null (unless OPTIONAL=true), or extraction failed.
+#     255 - Content argument is missing or key path is empty.
+# shellcheck disable=SC2329
+function yaml_extract_val() {
+    if [ "$#" -lt "1" ]; then
+        echo_error "yaml content argument is required"
+        return 255
+    fi
+
+    local content="$1"
+    local key_path="${2:-}"
+
+    if [ -z "$key_path" ]; then
+        echo_error "yaml key path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid "$content"; then
+        echo_error "cannot extract val for key '${key_path}'"
+        return 1
+    fi
+
+    local val=""
+    if ! val="$(__yq_run_content "$content" -r ".${key_path}")"; then
+        echo_error "cannot extract val for key '${key_path}'"
+        return 1
+    fi
+
+    if [[ "$val" == "null" ]]; then
+        if [[ "${OPTIONAL:-}" == "true" ]]; then
+            return 0
+        fi
+        echo_error "key '${key_path}' is missing or null"
+        return 1
+    fi
+
+    echo -n "$val"
+    return 0
+}
+
+# Extract a scalar value by key path from a YAML or JSON file.
+# Outputs the extracted value to stdout (or empty string when OPTIONAL=true and key is missing/null).
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "version", "services.api.image", "items[0].name").
+#          Required.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 and output empty string instead of failing when key is missing or null.
+#
+#   Return errors:
+#     1 - File is missing/invalid YAML/JSON, key is missing/null (unless OPTIONAL=true), or extraction failed.
+#     255 - File path or key path is empty.
+# shellcheck disable=SC2329
+function yaml_extract_val_from_file() {
+    local file_path="${1:-}"
+    local key_path="${2:-}"
+
+    if [ -z "$file_path" ]; then
+        echo_error "yaml file path is empty"
+        return 255
+    fi
+
+    if [ -z "$key_path" ]; then
+        echo_error "yaml key path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid_file "$file_path"; then
+        echo_error "cannot extract val for key '${key_path}' from yaml file '${file_path}'"
+        return 1
+    fi
+
+    local val=""
+    if ! val="$(__yq_run_file "$file_path" -r ".${key_path}")"; then
+        echo_error "cannot extract val for key '${key_path}' from yaml file '${file_path}'"
+        return 1
+    fi
+
+    if [[ "$val" == "null" ]]; then
+        if [[ "${OPTIONAL:-}" == "true" ]]; then
+            return 0
+        fi
+        echo_error "key '${key_path}' is missing or null in yaml file '${file_path}'"
+        return 1
+    fi
+
+    echo -n "$val"
+    return 0
+}
+
+# Internal helper to extract top-level key-value pairs into a destination associative array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - Runner function name ("__yq_run_content" or "__yq_run_file").
+#          Required.
+#     $2 - YAML/JSON content string or file path.
+#          Required.
+#     $3 - Name of destination associative array variable (declare -A).
+#          Required.
+#     $4 - Optional value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted value string
+#            $2 - Key string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 without modifying destination dict when document has no keys.
+#
+#   Return errors:
+#     1 - Key or value extraction or transformation failed, or document has no keys (unless OPTIONAL=true).
+#     255 - Invalid arguments, destination is not dict, or callback is undeclared.
+# shellcheck disable=SC2329
+function __yaml_extract_key_val() {
+    local run_fun="${1:-}"
+    local yaml_str_or_file="${2:-}"
+    local dest_dict_name="${3:-}"
+    local transform_vals_fun="${4:-}"
+
+    if [ -z "$run_fun" ]; then
+        echo_error "yaml runner function name is empty"
+        return 255
+    fi
+
+    if ! is_dict_var "$dest_dict_name"; then
+        echo_error "yaml kv dest dict name '${dest_dict_name}' is not dict"
+        return 255
+    fi
+
+    if [ -z "$transform_vals_fun" ]; then
+        transform_vals_fun="__yaml_no_transform"
+    fi
+
+    if ! is_function_declared "$transform_vals_fun"; then
+        echo_error "yaml kv transform vals func '${transform_vals_fun}' is not declared"
+        return 255
+    fi
+
+    local keys_raw=""
+    if ! keys_raw="$("$run_fun" "$yaml_str_or_file" -r '. | keys[]')"; then
+        echo_error "cannot extract keys from yaml"
+        return 1
+    fi
+
+    local -a keys=()
+    if [ -n "$keys_raw" ]; then
+        readarray -t keys <<< "$keys_raw"
+    fi
+
+    if [ "${#keys[@]}" -eq "0" ]; then
+        if [[ "${OPTIONAL:-}" == "true" ]]; then
+            return 0
+        fi
+        echo_error "yaml document contains no keys"
+        return 1
+    fi
+
+    local -n __yaml_extract_key_val_dest_dict="$dest_dict_name"
+    local k=""
+    for k in "${keys[@]}"; do
+        local v_pat=".[\"${k}\"]"
+        local v=""
+        if ! v="$("$run_fun" "$yaml_str_or_file" -r "$v_pat")"; then
+            echo_error "cannot extract value for key '${k}'"
+            return 1
+        fi
+        if ! v="$("$transform_vals_fun" "$v" "$k")"; then
+            echo_error "cannot transform value for key '${k}'"
+            return 1
+        fi
+        __yaml_extract_key_val_dest_dict["$k"]="$v"
+    done
+
+    return 0
+}
+
+# Extract top-level key-value pairs from a YAML or JSON string into a Bash associative array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Name of destination associative array variable (declare -A).
+#          Required.
+#     $3 - Value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted value string
+#            $2 - Key string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 without modifying destination dict when document has no keys.
+#
+#   Return errors:
+#     1 - Content is invalid YAML/JSON, document has no keys (unless OPTIONAL=true), or extraction/transform failed.
+#     255 - Invalid arguments, destination is not dict, or callback is undeclared.
+# shellcheck disable=SC2329
+function yaml_extract_key_val() {
+    if [ "$#" -lt "1" ]; then
+        echo_error "yaml content argument is required"
+        return 255
+    fi
+
+    local content="$1"
+    local dest_dict_name="${2:-}"
+    local transform_vals_fun="${3:-}"
+
+    if ! yaml_check_valid "$content"; then
+        echo_error "cannot extract dict from yaml"
+        return 1
+    fi
+
+    local ret_code="0"
+    if __yaml_extract_key_val "__yq_run_content" "$content" "$dest_dict_name" "$transform_vals_fun"; then
+        return 0
+    else
+        ret_code="$?"
+        return "$ret_code"
+    fi
+}
+
+# Extract top-level key-value pairs from a YAML or JSON file into a Bash associative array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Name of destination associative array variable (declare -A).
+#          Required.
+#     $3 - Value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted value string
+#            $2 - Key string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     CAN_EMPTY_YAML_FILE=true - Allow empty YAML/JSON file without error (dest dict remains untouched).
+#     OPTIONAL=true - Return 0 without modifying destination dict when document has no keys.
+#
+#   Return errors:
+#     1 - File is missing/invalid YAML/JSON, document has no keys (unless OPTIONAL=true), or extraction/transform failed.
+#     255 - Invalid arguments, destination is not dict, or callback is undeclared.
+# shellcheck disable=SC2329
+function yaml_extract_key_val_from_file() {
+    local file_path="${1:-}"
+    local dest_dict_name="${2:-}"
+    local transform_vals_fun="${3:-}"
+
+    if [ -z "$file_path" ]; then
+        echo_error "yaml file path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid_file "$file_path" "${CAN_EMPTY_YAML_FILE:-}"; then
+        echo_error "cannot extract dict from yaml file '${file_path}'"
+        return 1
+    fi
+
+    if [ ! -s "$file_path" ]; then
+        return 0
+    fi
+
+    local ret_code="0"
+    if __yaml_extract_key_val "__yq_run_file" "$file_path" "$dest_dict_name" "$transform_vals_fun"; then
+        return 0
+    else
+        ret_code="$?"
+        echo_error "cannot extract dict from yaml file '${file_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Internal helper to extract array elements by key path into a destination indexed array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - Runner function name ("__yq_run_content" or "__yq_run_file").
+#          Required.
+#     $2 - YAML/JSON content string or file path.
+#          Required.
+#     $3 - Key name or nested path without leading dot '.'.
+#          Required.
+#     $4 - Name of destination indexed array variable (declare -a).
+#          Required.
+#     $5 - Optional value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted element value string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 without modifying destination array when key is missing, null, or empty array.
+#
+#   Return errors:
+#     1 - Array extraction or transformation failed, or key is missing/empty (unless OPTIONAL=true).
+#     255 - Invalid arguments, destination is not array, or callback is undeclared.
+# shellcheck disable=SC2329
+function __yaml_extract_array() {
+    local run_fun="${1:-}"
+    local yaml_str_or_file="${2:-}"
+    local key_path="${3:-}"
+    local dest_arr_name="${4:-}"
+    local transform_vals_fun="${5:-}"
+
+    if [ -z "$run_fun" ] || [ -z "$key_path" ]; then
+        echo_error "yaml runner function or key path is empty"
+        return 255
+    fi
+
+    if ! is_array_var "$dest_arr_name"; then
+        echo_error "yaml array dest name '${dest_arr_name}' is not array"
+        return 255
+    fi
+
+    if [ -z "$transform_vals_fun" ]; then
+        transform_vals_fun="__yaml_no_transform"
+    fi
+
+    if ! is_function_declared "$transform_vals_fun"; then
+        echo_error "yaml array transform vals func '${transform_vals_fun}' is not declared"
+        return 255
+    fi
+
+    local key_type=""
+    if ! key_type="$("$run_fun" "$yaml_str_or_file" -r ".${key_path} | type")"; then
+        echo_error "cannot determine type for key '${key_path}'"
+        return 1
+    fi
+
+    if [[ "$key_type" == "null" ]]; then
+        if [[ "${OPTIONAL:-}" == "true" ]]; then
+            return 0
+        fi
+        echo_error "array key '${key_path}' is missing or null"
+        return 1
+    fi
+
+    local vals_raw=""
+    if ! vals_raw="$("$run_fun" "$yaml_str_or_file" -r ".${key_path}[]")"; then
+        echo_error "cannot extract array elements for key '${key_path}'"
+        return 1
+    fi
+
+    local -a raw_items=()
+    if [ -n "$vals_raw" ]; then
+        readarray -t raw_items <<< "$vals_raw"
+    fi
+
+    if [ "${#raw_items[@]}" -eq "0" ]; then
+        if [[ "${OPTIONAL:-}" == "true" ]]; then
+            return 0
+        fi
+        echo_error "array for key '${key_path}' is empty"
+        return 1
+    fi
+
+    local -n __yaml_extract_array_dest_arr="$dest_arr_name"
+    local indx="-1"
+    local v=""
+    for v in "${raw_items[@]}"; do
+        ((indx++)) || true
+        if ! v="$("$transform_vals_fun" "$v")"; then
+            echo_error "cannot transform value for index ${indx}"
+            return 1
+        fi
+        __yaml_extract_array_dest_arr["$indx"]="$v"
+    done
+
+    return 0
+}
+
+# Extract array elements by key path from a YAML or JSON string into a Bash indexed array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "tags", "services.web.ports").
+#          Required.
+#     $3 - Name of destination indexed array variable (declare -a).
+#          Required.
+#     $4 - Value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted element value string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 without modifying destination array when key is missing, null, or empty array.
+#
+#   Return errors:
+#     1 - Content is invalid YAML/JSON, key is missing/empty (unless OPTIONAL=true), or extraction/transform failed.
+#     255 - Invalid arguments, destination is not array, or callback is undeclared.
+# shellcheck disable=SC2329
+function yaml_extract_array() {
+    if [ "$#" -lt "1" ]; then
+        echo_error "yaml content argument is required"
+        return 255
+    fi
+
+    local content="$1"
+    local key_path="${2:-}"
+    local dest_arr_name="${3:-}"
+    local transform_vals_fun="${4:-}"
+
+    if ! yaml_check_valid "$content"; then
+        echo_error "cannot extract array val for key '${key_path}'"
+        return 1
+    fi
+
+    local ret_code="0"
+    if __yaml_extract_array "__yq_run_content" "$content" "$key_path" "$dest_arr_name" "$transform_vals_fun"; then
+        return 0
+    else
+        ret_code="$?"
+        echo_error "cannot extract array for key '${key_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Extract array elements by key path from a YAML or JSON file into a Bash indexed array.
+# Do not call inside a subshell because the destination variable is mutated via nameref.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "tags", "services.web.ports").
+#          Required.
+#     $3 - Name of destination indexed array variable (declare -a).
+#          Required.
+#     $4 - Value transform callback function name.
+#          Optional. Default: "__yaml_no_transform"
+#          Arguments:
+#            $1 - Extracted element value string
+#          Function can return next codes:
+#            0 - Success; transformed value written to stdout.
+#            [1-255] - Transform failed; abort extraction.
+#
+#   Envs:
+#     OPTIONAL=true - Return 0 without modifying destination array when key is missing, null, or empty array.
+#
+#   Return errors:
+#     1 - File is missing/invalid YAML/JSON, key is missing/empty (unless OPTIONAL=true), or extraction/transform failed.
+#     255 - Invalid arguments, destination is not array, or callback is undeclared.
+# shellcheck disable=SC2329
+function yaml_extract_array_from_file() {
+    local file_path="${1:-}"
+    local key_path="${2:-}"
+    local dest_arr_name="${3:-}"
+    local transform_vals_fun="${4:-}"
+
+    if [ -z "$file_path" ]; then
+        echo_error "yaml file path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid_file "$file_path"; then
+        echo_error "cannot extract array val for key '${key_path}' from yaml file '${file_path}'"
+        return 1
+    fi
+
+    local ret_code="0"
+    if __yaml_extract_array "__yq_run_file" "$file_path" "$key_path" "$dest_arr_name" "$transform_vals_fun"; then
+        return 0
+    else
+        ret_code="$?"
+        echo_error "cannot extract array for key '${key_path}' from yaml file '${file_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Build a yq assignment expression string for a given key path, value, and value type.
+# Outputs the yq expression to stdout.
+#
+#   Arguments:
+#     $1 - Key name or nested path without leading dot '.'.
+#          Required.
+#     $2 - Value to assign (ignored when type is "null").
+#          Optional. Default: ""
+#     $3 - Value type: "str", "num", "bool", "null", or "raw".
+#          Optional. Default: "${YAML_SET_TYPE:-str}"
+#
+#   Envs:
+#     YAML_SET_TYPE=type - Default value type when $3 is omitted ("str", "num", "bool", "null", "raw").
+#
+#   Return errors:
+#     1 - Value does not match requested type or type is unknown.
+#     255 - Key path is empty.
+# shellcheck disable=SC2329
+function __yaml_build_set_expr() {
+    local key_path="${1:-}"
+    local val="${2:-}"
+    local val_type="${3:-${YAML_SET_TYPE:-str}}"
+
+    if [ -z "$key_path" ]; then
+        echo_error "yaml key path is empty"
+        return 255
+    fi
+
+    case "$val_type" in
+        str)
+            echo -n ".${key_path} = strenv(__YQ_SET_STR_VAL)"
+            return 0
+            ;;
+        num)
+            if ! [[ "$val" =~ ^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
+                echo_error "value '${val}' for key '${key_path}' is not valid number"
+                return 1
+            fi
+            echo -n ".${key_path} = ${val}"
+            return 0
+            ;;
+        bool)
+            if [[ "$val" != "true" && "$val" != "false" ]]; then
+                echo_error "value '${val}' for key '${key_path}' is not valid bool (expected true or false)"
+                return 1
+            fi
+            echo -n ".${key_path} = ${val}"
+            return 0
+            ;;
+        null)
+            echo -n ".${key_path} = null"
+            return 0
+            ;;
+        raw)
+            if [ -z "$val" ]; then
+                echo_error "raw value for key '${key_path}' cannot be empty"
+                return 1
+            fi
+            echo -n ".${key_path} = ${val}"
+            return 0
+            ;;
+        *)
+            echo_error "unknown val type '${val_type}' for key '${key_path}' (supported: str, num, bool, null, raw)"
+            return 1
+            ;;
+    esac
+}
+
+# Set a value by key path in a YAML or JSON content string.
+# Outputs updated YAML (or JSON when AS_JSON is non-empty) to stdout.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "version", "services.api.replicas").
+#          Required.
+#     $3 - Value to set (ignored if type is "null").
+#          Optional. Default: ""
+#     $4 - Value type: "str", "num", "bool", "null", or "raw" (yq expression).
+#          Optional. Default: "${YAML_SET_TYPE:-str}"
+#
+#   Envs:
+#     AS_JSON=true - Output result in JSON format instead of YAML.
+#     YAML_SET_TYPE=type - Default value type ("str", "num", "bool", "null", "raw").
+#
+#   Return errors:
+#     [1-254] - Content is invalid YAML/JSON, value type validation failed, or yq failed.
+#     255 - Content argument is missing or key path is empty.
+# shellcheck disable=SC2329
+function yaml_set_key() {
+    if [ "$#" -lt "2" ]; then
+        echo_error "yaml content and key path arguments are required"
+        return 255
+    fi
+
+    local content="$1"
+    local key_path="$2"
+    local val="${3:-}"
+    local val_type="${4:-${YAML_SET_TYPE:-str}}"
+
+    if [ -z "$key_path" ]; then
+        echo_error "yaml key path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid "$content"; then
+        echo_error "cannot set val for key '${key_path}'"
+        return 1
+    fi
+
+    local expr=""
+    if ! expr="$(__yaml_build_set_expr "$key_path" "$val" "$val_type")"; then
+        return 1
+    fi
+
+    local -a yq_args=()
+    if [ -n "${AS_JSON:-}" ]; then
+        yq_args+=("-o=json")
+    else
+        yq_args+=("-o=yaml")
+    fi
+
+    export __YQ_SET_STR_VAL="$val"
+    local ret_code="0"
+    if __yq_run_content "$content" "${yq_args[@]}" "$expr"; then
+        unset __YQ_SET_STR_VAL
+        return 0
+    else
+        ret_code="$?"
+        unset __YQ_SET_STR_VAL
+        echo_error "cannot set val for key '${key_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Set a value by key path in a YAML or JSON file in-place.
+# Creates the file initialized with '{}' if it does not exist or is empty.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "version", "services.api.replicas").
+#          Required.
+#     $3 - Value to set (ignored if type is "null").
+#          Optional. Default: ""
+#     $4 - Value type: "str", "num", "bool", "null", or "raw" (yq expression).
+#          Optional. Default: "${YAML_SET_TYPE:-str}"
+#
+#   Envs:
+#     AS_JSON=true - Keep file in JSON format instead of YAML.
+#     YAML_SET_TYPE=type - Default value type ("str", "num", "bool", "null", "raw").
+#
+#   Return errors:
+#     [1-254] - File creation failed, file is invalid YAML/JSON, value type validation failed, or yq failed.
+#     255 - File path or key path is empty.
+# shellcheck disable=SC2329
+function yaml_set_key_in_file() {
+    local file_path="${1:-}"
+    local key_path="${2:-}"
+    local val="${3:-}"
+    local val_type="${4:-${YAML_SET_TYPE:-str}}"
+
+    if [ -z "$file_path" ] || [ -z "$key_path" ]; then
+        echo_error "yaml file path or key path is empty"
+        return 255
+    fi
+
+    if [ ! -f "$file_path" ]; then
+        local parent_dir=""
+        parent_dir="$(dirname "$file_path")"
+        if [ -n "$parent_dir" ] && [ ! -d "$parent_dir" ]; then
+            if ! mkdir -p "$parent_dir"; then
+                echo_error "cannot create parent directory '${parent_dir}' for yaml file '${file_path}'"
+                return 1
+            fi
+        fi
+        if ! touch "$file_path"; then
+            echo_error "cannot create yaml file '${file_path}'"
+            return 1
+        fi
+    fi
+
+    if [ ! -s "$file_path" ]; then
+        if ! printf '{}\n' > "$file_path"; then
+            echo_error "cannot initialize empty yaml file '${file_path}'"
+            return 1
+        fi
+    fi
+
+    if ! yaml_check_valid_file "$file_path"; then
+        echo_error "cannot set val for key '${key_path}' in yaml file '${file_path}'"
+        return 1
+    fi
+
+    local expr=""
+    if ! expr="$(__yaml_build_set_expr "$key_path" "$val" "$val_type")"; then
+        return 1
+    fi
+
+    local -a yq_args=("-i")
+    if [ -n "${AS_JSON:-}" ]; then
+        yq_args+=("-o=json")
+    else
+        yq_args+=("-o=yaml")
+    fi
+
+    export __YQ_SET_STR_VAL="$val"
+    local ret_code="0"
+    if __yq_run_file "$file_path" "${yq_args[@]}" "$expr" > /dev/null; then
+        unset __YQ_SET_STR_VAL
+        return 0
+    else
+        ret_code="$?"
+        unset __YQ_SET_STR_VAL
+        echo_error "cannot set val for key '${key_path}' in yaml file '${file_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Delete a key by key path from a YAML or JSON content string.
+# Outputs updated YAML (or JSON when AS_JSON is non-empty) to stdout.
+#
+#   Arguments:
+#     $1 - YAML or JSON content string.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "debug", "services.api.env").
+#          Required.
+#
+#   Envs:
+#     AS_JSON=true - Output result in JSON format instead of YAML.
+#
+#   Return errors:
+#     [1-254] - Content is invalid YAML/JSON or yq deletion failed.
+#     255 - Content argument is missing or key path is empty.
+# shellcheck disable=SC2329
+function yaml_delete_key() {
+    if [ "$#" -lt "2" ]; then
+        echo_error "yaml content and key path arguments are required"
+        return 255
+    fi
+
+    local content="$1"
+    local key_path="$2"
+
+    if [ -z "$key_path" ]; then
+        echo_error "yaml key path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid "$content"; then
+        echo_error "cannot delete key '${key_path}'"
+        return 1
+    fi
+
+    local -a yq_args=()
+    if [ -n "${AS_JSON:-}" ]; then
+        yq_args+=("-o=json")
+    else
+        yq_args+=("-o=yaml")
+    fi
+
+    local ret_code="0"
+    if __yq_run_content "$content" "${yq_args[@]}" "del(.${key_path})"; then
+        return 0
+    else
+        ret_code="$?"
+        echo_error "cannot delete key '${key_path}'"
+        return "$ret_code"
+    fi
+}
+
+# Delete a key by key path from a YAML or JSON file in-place.
+#
+#   Arguments:
+#     $1 - Path to YAML or JSON file.
+#          Required.
+#     $2 - Key name or nested path without leading dot '.' (e.g. "debug", "services.api.env").
+#          Required.
+#
+#   Envs:
+#     AS_JSON=true - Keep file in JSON format instead of YAML.
+#
+#   Return errors:
+#     [1-254] - File is missing/invalid YAML/JSON or yq deletion failed.
+#     255 - File path or key path is empty.
+# shellcheck disable=SC2329
+function yaml_delete_key_in_file() {
+    local file_path="${1:-}"
+    local key_path="${2:-}"
+
+    if [ -z "$file_path" ] || [ -z "$key_path" ]; then
+        echo_error "yaml file path or key path is empty"
+        return 255
+    fi
+
+    if ! yaml_check_valid_file "$file_path"; then
+        echo_error "cannot delete key '${key_path}' in yaml file '${file_path}'"
+        return 1
+    fi
+
+    local -a yq_args=("-i")
+    if [ -n "${AS_JSON:-}" ]; then
+        yq_args+=("-o=json")
+    else
+        yq_args+=("-o=yaml")
+    fi
+
+    local ret_code="0"
+    if __yq_run_file "$file_path" "${yq_args[@]}" "del(.${key_path})" > /dev/null; then
+        return 0
+    else
+        ret_code="$?"
+        echo_error "cannot delete key '${key_path}' in yaml file '${file_path}'"
+        return "$ret_code"
+    fi
+}
+
+# End lib-bash/src/include/11_base_yaml.sh
+
 # Start lib-bash/src/include/20_base_users_01_fn.sh
 
 # shellcheck disable=SC2034
@@ -9188,6 +10203,35 @@ CONST_DOCKER_ADDITIONAL_PACKAGES_ARG="--docker-install-additional-packages"
 # shellcheck disable=SC2034
 CONST_DOCKER_ADDITIONAL_PACKAGES_ENV="DOCKER_ADDITIONAL_PACKAGES"
 
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_ARG="--docker-registry-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_ENV="DOCKER_REGISTRY_PROXY"
+
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG="--docker-registry-proxy-configure"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_CONFIGURE_ENV="DOCKER_REGISTRY_CONFIGURE"
+
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_DIR="/srv/docker-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_STORE_DIR="/srv/docker-proxy/store"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE="/srv/docker-proxy/.tmp-image.tar"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE="/srv/docker-proxy/image.tar"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT="/srv/docker-proxy/start.sh"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME="registry-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE="local/registry-proxy:pinned"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:5000"
+# shellcheck disable=SC2034
+CONST_DOCKER_DAEMON_CONF_FILE="/etc/docker/daemon.json"
+
 # shellcheck disable=SC2329
 function install_docker_via_apt() {
     local packages=(
@@ -9279,6 +10323,594 @@ function install_docker_via_apk() {
     return 0
 }
 
+# Create registry proxy directories and set root:root ownership with mode 700.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Directory creation or permission update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_prepare_dirs() {
+    local -a proxy_dirs=(
+        "$CONST_DOCKER_REGISTRY_PROXY_DIR"
+        "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"
+    )
+    local proxy_dir=""
+
+    for proxy_dir in "${proxy_dirs[@]}"; do
+        if ! mkdir -p "$proxy_dir"; then
+            echo_error "Cannot create docker registry proxy directory '$proxy_dir'"
+            return 1
+        fi
+
+        if ! set_only_root_perm_for_path "$proxy_dir"; then
+            echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$proxy_dir'"
+            return 1
+        fi
+    done
+
+    return 0
+}
+
+# Tag the pulled registry image as the pinned local image and atomically save its tar.
+#
+#   Arguments:
+#     $1 - Upstream registry image tag such as 3.1.4.
+#          Required.
+#
+#   Return errors:
+#     1 - Image tag is empty, or tagging, saving, or moving the image tar failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_tag_and_save_image() {
+    local image_tag="${1:-}"
+
+    if str_empty "$image_tag"; then
+        echo_error "Docker registry proxy image tag is empty"
+        return 1
+    fi
+
+    local source_image="registry:${image_tag}"
+
+    if ! docker tag "$source_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
+        echo_error "Cannot tag '$source_image' as '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
+        return 1
+    fi
+
+    if ! rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE"; then
+        echo_error "Cannot remove temporary image tar '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE'"
+        return 1
+    fi
+
+    if ! docker save -o "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
+        echo_error "Cannot save docker registry proxy image to '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE'"
+        rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" || true
+        return 1
+    fi
+
+    if ! mv "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE"; then
+        echo_error "Cannot replace docker registry proxy image tar '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE'"
+        rm -f "$CONST_DOCKER_REGISTRY_PROXY_IMAGE_TMP_FILE" || true
+        return 1
+    fi
+
+    echo_info "Docker registry proxy image tar saved to '$CONST_DOCKER_REGISTRY_PROXY_IMAGE_FILE'"
+    return 0
+}
+
+# Write the executable registry proxy start script and set root:root mode 700.
+#
+#   Arguments:
+#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Start script sync or permission update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_sync_start_script() {
+    local not_ask="${1:-false}"
+
+    local script_content=""
+    script_content="$(cat <<'__DOCKER_REGISTRY_PROXY_START_SCRIPT__'
+
+
+image_file="/srv/docker-proxy/image.tar"
+image_tag="local/registry-proxy:pinned"
+container_name="registry-proxy"
+if [ -f "$image_file" ] && ! docker image inspect "$image_tag" >/dev/null 2>&1; then
+  if ! docker load -i "$image_file"; then
+      echo "Cannot load image file $image_file"
+      exit 1
+  fi
+fi
+if ! docker container inspect "$container_name" >/dev/null 2>&1; then
+  docker run -d \
+      --name "$container_name" \
+      --restart=always \
+      --pull=never \
+      -p 127.0.0.1:5000:5000 \
+      -v /srv/docker-proxy/store:/var/lib/registry \
+      -e REGISTRY_PROXY_REMOTEURL=https://docker.io \
+      -e REGISTRY_STORAGE_DELETE_ENABLED=true \
+      "$image_tag"
+  exit $?
+fi
+__DOCKER_REGISTRY_PROXY_START_SCRIPT__
+)"
+
+    if ! sync_file_content "$script_content" "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "Docker registry proxy start script" "$not_ask"; then
+        echo_error "Cannot sync docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
+        return 1
+    fi
+
+    if ! set_path_perm_with_owner "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT" "700" "root:root"; then
+        echo_error "Cannot set root:root mode 700 on docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'"
+        return 1
+    fi
+
+    return 0
+}
+
+# Check whether the registry proxy container exists.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Container does not exist or docker inspect failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_container_exists() {
+    if docker container inspect "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME" > /dev/null 2>&1; then
+        return 0
+    fi
+
+    return 1
+}
+
+# Check whether the existing registry proxy container runs the requested registry tag.
+# The container runs the pinned local tag, so the container image ID is compared with
+# the local registry:<tag> image ID.
+#
+#   Arguments:
+#     $1 - Expected upstream registry image tag such as 3.1.4.
+#          Required.
+#
+#   Return errors:
+#     1 - Container is absent, image metadata cannot be inspected, container image differs
+#         from the pinned image, local registry:<tag> image is absent, or image IDs differ.
+# shellcheck disable=SC2329
+function docker_registry_proxy_container_matches_tag() {
+    local expected_tag="${1:-}"
+
+    if str_empty "$expected_tag"; then
+        echo_error "Expected docker registry proxy image tag is empty"
+        return 1
+    fi
+
+    if ! docker_registry_proxy_container_exists; then
+        echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' does not exist"
+        return 1
+    fi
+
+    local container_image=""
+    if ! container_image="$(docker container inspect --format '{{.Config.Image}}' "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME")"; then
+        echo_error "Cannot inspect image name of docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
+        return 1
+    fi
+
+    if ! str_eq "$container_image" "$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE"; then
+        echo_info "Docker registry proxy container image '$container_image' differs from '$CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE'"
+        return 1
+    fi
+
+    local container_image_id=""
+    if ! container_image_id="$(docker container inspect --format '{{.Image}}' "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME")"; then
+        echo_error "Cannot inspect image id of docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
+        return 1
+    fi
+
+    local expected_image="registry:${expected_tag}"
+    local expected_image_id=""
+    if ! expected_image_id="$(docker image inspect --format '{{.Id}}' "$expected_image" 2>/dev/null)"; then
+        echo_info "Docker registry proxy image '$expected_image' is not present locally"
+        return 1
+    fi
+
+    if ! str_eq "$container_image_id" "$expected_image_id"; then
+        echo_info "Docker registry proxy container image id differs from '$expected_image' image id"
+        return 1
+    fi
+
+    return 0
+}
+
+# Pull the requested registry image, save it, write the start script, and start the container.
+# On pull failure logs a warning and skips proxy image/container changes without removing
+# any existing container.
+#
+#   Arguments:
+#     $1 - Upstream registry image tag such as 3.1.4.
+#          Required.
+#     $2 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Proxy directories, image tar, start script, old container removal, or start failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_pull_and_install() {
+    local image_tag="${1:-}"
+    local not_ask="${2:-false}"
+
+    if str_empty "$image_tag"; then
+        echo_error "Docker registry proxy image tag is empty"
+        return 1
+    fi
+
+    local source_image="registry:${image_tag}"
+    echo_info "Pull docker registry proxy image '$source_image'..."
+
+    if ! docker pull "$source_image"; then
+        echo_warn "Cannot pull docker registry proxy image '$source_image'. Skip registry proxy update"
+        return 0
+    fi
+
+    if ! docker_registry_proxy_prepare_dirs; then
+        return 1
+    fi
+
+    if ! docker_registry_proxy_tag_and_save_image "$image_tag"; then
+        return 1
+    fi
+
+    if ! docker_registry_proxy_sync_start_script "$not_ask"; then
+        return 1
+    fi
+
+    if docker_registry_proxy_container_exists; then
+        echo_info "Remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'..."
+        if ! docker container rm -f "$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME"; then
+            echo_error "Cannot remove existing docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME'"
+            return 1
+        fi
+    fi
+
+    echo_info "Run docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT'..."
+    if ! "$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT"; then
+        echo_error "Docker registry proxy start script '$CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT' failed"
+        return 1
+    fi
+
+    return 0
+}
+
+# Read docker daemon JSON config and validate that it is a JSON object.
+# Returns "{}" when the config file is missing or empty.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Config file cannot be read, is not valid JSON, or is not a JSON object.
+# shellcheck disable=SC2329
+function docker_daemon_conf_read() {
+    if ! is_file_path_exists "$CONST_DOCKER_DAEMON_CONF_FILE"; then
+        echo -n "{}"
+        return 0
+    fi
+
+    local content=""
+    if ! content="$(cat "$CONST_DOCKER_DAEMON_CONF_FILE")"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_empty "$content"; then
+        echo -n "{}"
+        return 0
+    fi
+
+    local content_type=""
+    if ! content_type="$(jq -r 'type' <<<"$content")"; then
+        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is not valid JSON"
+        return 1
+    fi
+
+    if ! str_eq "$content_type" "object"; then
+        echo_error "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' must be a JSON object"
+        return 1
+    fi
+
+    echo -n "$content"
+    return 0
+}
+
+# Check whether the docker daemon registry-mirrors array contains the proxy mirror URL.
+#
+#   Arguments:
+#     $1 - Docker daemon config JSON content.
+#          Required.
+#
+#   Return errors:
+#     1 - Proxy mirror URL is not present in the registry-mirrors array.
+#     255 - Content is empty or is not valid JSON.
+# shellcheck disable=SC2329
+function docker_daemon_conf_has_proxy_mirror() {
+    local content="${1:-}"
+
+    if str_empty "$content"; then
+        echo_error "Docker daemon config content is empty"
+        return 255
+    fi
+
+    local jq_ret="0"
+    if jq -e --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
+        if (.["registry-mirrors"] | type) == "array" then
+            (.["registry-mirrors"] | index($url)) != null
+        else
+            false
+        end
+    ' <<<"$content" > /dev/null; then
+        return 0
+    else
+        jq_ret="$?"
+    fi
+
+    if num_eq "$jq_ret" "1"; then
+        return 1
+    fi
+
+    echo_error "Cannot parse docker daemon config JSON"
+    return 255
+}
+
+# Restart the docker daemon service for the configured package manager.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Package manager is unsupported or docker daemon restart failed.
+#     255 - Service restart helper rejected the service name.
+# shellcheck disable=SC2329
+function docker_restart_daemon() {
+    local pkg_manager=""
+    if ! pkg_manager="$(get_package_manager)"; then
+        echo_error "Cannot resolve package manager for docker daemon restart"
+        return 1
+    fi
+
+    local service_name=""
+    if [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APT" ]]; then
+        service_name="docker"
+    elif [[ "$pkg_manager" == "$SYS_PACKAGES_ENGINE_APK" ]]; then
+        service_name="dockerd"
+    else
+        echo_error "Incorrect package manager '$pkg_manager' for docker daemon restart"
+        return 1
+    fi
+
+    if ! restart_service_with_revert "$service_name"; then
+        echo_error "Cannot restart docker daemon service '$service_name'"
+        return 1
+    fi
+
+    return 0
+}
+
+# Atomically sync docker daemon config content and restart the daemon when it changes.
+#
+#   Arguments:
+#     $1 - New docker daemon config JSON content.
+#          Required.
+#     $2 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config content is empty, sync failed, or docker daemon restart failed.
+# shellcheck disable=SC2329
+function docker_daemon_conf_apply_content() {
+    local content="${1:-}"
+    local not_ask="${2:-false}"
+
+    if str_empty "$content"; then
+        echo_error "Docker daemon config content is empty"
+        return 1
+    fi
+
+    local sync_ret="0"
+    if sync_file_content_with_diff_ret_code "$content" "$CONST_DOCKER_DAEMON_CONF_FILE" "Docker daemon config" "$not_ask"; then
+        sync_ret="0"
+    else
+        sync_ret="$?"
+    fi
+
+    if num_eq "$sync_ret" "0"; then
+        echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' is up to date"
+        return 0
+    fi
+
+    if ! num_eq "$sync_ret" "1"; then
+        echo_error "Cannot sync docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    echo_info "Docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE' updated. Restart docker daemon..."
+    if ! docker_restart_daemon; then
+        echo_error "Cannot restart docker daemon after config update"
+        return 1
+    fi
+
+    return 0
+}
+
+# Ensure the proxy mirror URL is present in docker daemon registry-mirrors.
+#
+#   Arguments:
+#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config read, mirror addition, sync, or daemon restart failed.
+# shellcheck disable=SC2329
+function docker_daemon_conf_ensure_proxy_mirror() {
+    local not_ask="${1:-false}"
+
+    local content=""
+    if ! content="$(docker_daemon_conf_read)"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    local has_mirror="false"
+    local has_ret="0"
+    if docker_daemon_conf_has_proxy_mirror "$content"; then
+        has_mirror="true"
+    else
+        has_ret="$?"
+    fi
+
+    if num_eq "$has_ret" "255"; then
+        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_eq "$has_mirror" "true"; then
+        echo_info "Docker daemon already configured with registry proxy mirror '$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL'"
+        return 0
+    fi
+
+    local new_content=""
+    if ! new_content="$(jq --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
+        if (.["registry-mirrors"] == null) then
+            .["registry-mirrors"] = [$url]
+        elif ((.["registry-mirrors"] | type) == "array") then
+            .["registry-mirrors"] = (.["registry-mirrors"] + [$url])
+        else
+            error("registry-mirrors must be an array")
+        end
+    ' <<<"$content")"; then
+        echo_error "Cannot add registry proxy mirror to '$CONST_DOCKER_DAEMON_CONF_FILE'. 'registry-mirrors' must be a JSON array"
+        return 1
+    fi
+
+    if ! docker_daemon_conf_apply_content "$new_content" "$not_ask"; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Remove the proxy mirror URL from docker daemon registry-mirrors when present.
+#
+#   Arguments:
+#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Config read, mirror removal, sync, or daemon restart failed.
+# shellcheck disable=SC2329
+function docker_daemon_conf_remove_proxy_mirror() {
+    local not_ask="${1:-false}"
+
+    local content=""
+    if ! content="$(docker_daemon_conf_read)"; then
+        echo_error "Cannot read docker daemon config '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    local has_mirror="false"
+    local has_ret="0"
+    if docker_daemon_conf_has_proxy_mirror "$content"; then
+        has_mirror="true"
+    else
+        has_ret="$?"
+    fi
+
+    if num_eq "$has_ret" "255"; then
+        echo_error "Cannot inspect docker daemon registry-mirrors in '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if str_eq "$has_mirror" "false"; then
+        echo_info "Docker daemon is not configured with registry proxy mirror '$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL'"
+        return 0
+    fi
+
+    local new_content=""
+    if ! new_content="$(jq --arg url "$CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL" '
+        .["registry-mirrors"] |= map(select(. != $url))
+    ' <<<"$content")"; then
+        echo_error "Cannot remove registry proxy mirror from '$CONST_DOCKER_DAEMON_CONF_FILE'"
+        return 1
+    fi
+
+    if ! docker_daemon_conf_apply_content "$new_content" "$not_ask"; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Apply registry proxy installation/update and docker daemon mirror configuration.
+# Existing container tags are compared by image ID because the container runs the pinned
+# local image tag. Only an exact configure value "true" enables the mirror; unset or any
+# other value removes the proxy mirror from docker daemon config.
+#
+#   Arguments:
+#     $1 - Upstream registry image tag; empty skips container management.
+#          Optional. Default: ""
+#     $2 - Configure flag value; exact "true" enables proxy mirror.
+#          Optional. Default: "false"
+#     $3 - Value returned by parse_not_ask.
+#          Optional. Default: "false"
+#
+#   Return errors:
+#     1 - Registry proxy installation/update or docker daemon config update failed.
+# shellcheck disable=SC2329
+function docker_registry_proxy_apply() {
+    local proxy_tag="${1:-}"
+    local configure="${2:-false}"
+    local not_ask="${3:-false}"
+
+    if str_empty "$proxy_tag"; then
+        echo_info "Docker registry proxy tag is not set. Skip registry proxy setup"
+    else
+        echo_info "Docker registry proxy image tag '$proxy_tag' is set"
+
+        if docker_registry_proxy_container_exists; then
+            if docker_registry_proxy_container_matches_tag "$proxy_tag"; then
+                echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' already runs 'registry:${proxy_tag}'"
+            else
+                echo_info "Docker registry proxy container needs update to 'registry:${proxy_tag}'"
+                if ! docker_registry_proxy_pull_and_install "$proxy_tag" "$not_ask"; then
+                    echo_error "Cannot update docker registry proxy container"
+                    return 1
+                fi
+            fi
+        else
+            echo_info "Docker registry proxy container '$CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME' not found. Install..."
+            if ! docker_registry_proxy_pull_and_install "$proxy_tag" "$not_ask"; then
+                echo_error "Cannot install docker registry proxy container"
+                return 1
+            fi
+        fi
+    fi
+
+    if str_eq "$configure" "true"; then
+        if ! docker_daemon_conf_ensure_proxy_mirror "$not_ask"; then
+            echo_error "Cannot configure docker daemon registry proxy mirror"
+            return 1
+        fi
+    else
+        if ! docker_daemon_conf_remove_proxy_mirror "$not_ask"; then
+            echo_error "Cannot remove docker daemon registry proxy mirror"
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
 # shellcheck disable=SC2329
 function phase_docker_run() {
     echo_info "Install docker..."
@@ -9288,6 +10920,21 @@ function phase_docker_run() {
         echo_error "Cannot parse additional packages"
         return 1
     fi
+
+    local registry_proxy_tag=""
+    if ! registry_proxy_tag="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_ARG" "$CONST_DOCKER_REGISTRY_PROXY_ENV" "$@")"; then
+        echo_error "Cannot parse docker registry proxy tag"
+        return 1
+    fi
+
+    local registry_proxy_configure=""
+    if ! registry_proxy_configure="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@")"; then
+        echo_error "Cannot parse docker registry proxy configure option"
+        return 1
+    fi
+
+    local not_ask=""
+    not_ask="$(parse_not_ask "$@")"
 
     local -a docker_additional_pkgs=()
 
@@ -9319,6 +10966,11 @@ function phase_docker_run() {
     fi 
 
     echo_info "Docker installed!"
+
+    if ! docker_registry_proxy_apply "$registry_proxy_tag" "$registry_proxy_configure" "$not_ask"; then
+        echo_error "Cannot apply docker registry proxy configuration"
+        return 1
+    fi
 }
 
 # shellcheck disable=SC2329
@@ -9331,6 +10983,17 @@ function phase_docker_help() {
       install additional packages for docker (for example luci-app-dockerman for OpenWRT)
       Optional.
       Can be provided with env $CONST_DOCKER_ADDITIONAL_PACKAGES_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_ARG TAG
+      Tag of registry image to install as local docker registry proxy (for example 3.1.4)
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG true
+      Configure docker daemon registry-mirrors to use docker registry proxy when set to true
+      Any other value removes proxy mirror from docker daemon configuration
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_CONFIGURE_ENV
 "
  }
 
