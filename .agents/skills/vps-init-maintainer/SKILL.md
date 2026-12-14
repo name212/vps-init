@@ -93,6 +93,7 @@ function phase_<name>_disable_env() {
 
 * Override execution order dynamically if needed by defining `global_reorder_phase(phase_name, current_index)`.
 * Update `examples/example.env` with commented-out `DISABLE_<NAME>="true"` and phase-specific ENV variables.
+* Phase should be idempotent. Multiple runs phase with same configuration should generate same result.
 
 ## 4. Adding a New Command (`src/include/cmd_XX_<name>.sh`)
 

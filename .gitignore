@@ -28,3 +28,4 @@ virtualbox/
 *.local.conf.env
 
 .clinerules
+.prompt-input.md
