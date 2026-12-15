@@ -9,7 +9,7 @@ PHASES_WITH_INDEX["remove_upgrade"]="01"
 function phase_remove_upgrade_run() {
     echo_info "Remove unattended upgrades..."
 
-    if ! stop_apt_unattended_upgrades; then
+    if ! apt_stop_unattended_upgrades; then
         echo_error "Cannot stop apt unattended upgrades"
         return 1
     fi
