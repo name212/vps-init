@@ -171,6 +171,7 @@ function docker_container_exists() {
 
 # Compare a remote Docker image's config SHA256 against a local image's ID (.Id).
 # Works for both `docker pull` and `docker load` images without pulling layers.
+# Local inspect JSON is parsed with jq because .Variant is absent on some Docker versions.
 #
 #   Arguments:
 #     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest").
@@ -196,14 +197,28 @@ function docker_check_image_sha_equal() {
         return 255
     fi
 
+    local local_inspect_json=""
     local local_info=""
     local local_id=""
     local local_os=""
     local local_arch=""
     local local_variant=""
-    if ! local_info="$(docker image inspect "$local_image" \
-        --format '{{.Id}}|{{.Os}}|{{.Architecture}}|{{.Variant}}' 2>&1)"; then
+    if ! local_inspect_json="$(docker image inspect "$local_image" 2>&1)"; then
         echo_warn "local image '$local_image' not found"
+        return 1
+    fi
+
+    if ! local_info="$(jq -r '
+        .[0]
+        | [
+            (.Id // ""),
+            (.Os // ""),
+            (.Architecture // ""),
+            (.Variant // "")
+        ]
+        | join("|")
+    ' <<<"$local_inspect_json" 2>/dev/null)"; then
+        echo_error "Failed to parse local image inspect JSON for '${local_image}'"
         return 1
     fi
 
