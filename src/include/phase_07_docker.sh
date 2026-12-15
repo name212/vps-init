@@ -127,10 +127,9 @@ function phase_docker_run() {
         return 1
     fi
 
-    local registry_proxy_configure=""
-    if ! registry_proxy_configure="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@")"; then
-        echo_error "Cannot parse docker registry proxy configure option"
-        return 1
+    local registry_proxy_configure="false"
+    if arg_flag_is_set "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@"; then
+        registry_proxy_configure="true"
     fi
 
     local not_ask=""
@@ -189,7 +188,7 @@ function phase_docker_help() {
       Optional.
       Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_ENV
 
-    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG true
+    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG
       Configure docker daemon registry-mirrors to use docker registry proxy when set to true
       Any other value removes proxy mirror from docker daemon configuration
       Optional.

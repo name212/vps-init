@@ -86,7 +86,7 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       --pull=never \\
       -p 127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}:5000 \\
       -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
-      -e REGISTRY_PROXY_REMOTEURL=https://docker.io \\
+      -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \\
       -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
       "\$image_tag"
   exit \$?

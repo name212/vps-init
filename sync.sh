@@ -8183,7 +8183,7 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       --pull=never \\
       -p 127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}:5000 \\
       -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
-      -e REGISTRY_PROXY_REMOTEURL=https://docker.io \\
+      -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \\
       -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
       "\$image_tag"
   exit \$?
@@ -11096,10 +11096,9 @@ function phase_docker_run() {
         return 1
     fi
 
-    local registry_proxy_configure=""
-    if ! registry_proxy_configure="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@")"; then
-        echo_error "Cannot parse docker registry proxy configure option"
-        return 1
+    local registry_proxy_configure="false"
+    if arg_flag_is_set "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@"; then
+        registry_proxy_configure="true"
     fi
 
     local not_ask=""
@@ -11158,7 +11157,7 @@ function phase_docker_help() {
       Optional.
       Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_ENV
 
-    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG true
+    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG
       Configure docker daemon registry-mirrors to use docker registry proxy when set to true
       Any other value removes proxy mirror from docker daemon configuration
       Optional.
