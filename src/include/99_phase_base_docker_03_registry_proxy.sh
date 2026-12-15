@@ -16,11 +16,15 @@ CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT="/srv/docker-proxy/start.sh"
 CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME="registry-proxy"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE="local/registry-proxy:pinned"
+# nobody:nogroup UID:GID used by the registry proxy container.
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_RUN_AS="65534:65534"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT="5000"
 CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}"
 
-# Create registry proxy directories and set root:root ownership with mode 700.
+# Create registry proxy directories, secure the parent as root:root mode 700,
+# and give the store directory nobody ownership with mode 700 for container writes.
 #
 #   Arguments:
 #     No arguments
@@ -29,23 +33,25 @@ CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:${CONST_DOCKER_REGISTRY
 #     1 - Directory creation or permission update failed.
 # shellcheck disable=SC2329
 function docker_registry_proxy_prepare_dirs() {
-    local -a proxy_dirs=(
-        "$CONST_DOCKER_REGISTRY_PROXY_DIR"
-        "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"
-    )
-    local proxy_dir=""
+    if ! mkdir -p "$CONST_DOCKER_REGISTRY_PROXY_DIR"; then
+        echo_error "Cannot create docker registry proxy directory '$CONST_DOCKER_REGISTRY_PROXY_DIR'"
+        return 1
+    fi
 
-    for proxy_dir in "${proxy_dirs[@]}"; do
-        if ! mkdir -p "$proxy_dir"; then
-            echo_error "Cannot create docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
+    if ! set_only_root_perm_for_path "$CONST_DOCKER_REGISTRY_PROXY_DIR"; then
+        echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$CONST_DOCKER_REGISTRY_PROXY_DIR'"
+        return 1
+    fi
 
-        if ! set_only_root_perm_for_path "$proxy_dir"; then
-            echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
-    done
+    if ! mkdir -p "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"; then
+        echo_error "Cannot create docker registry proxy store directory '$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR'"
+        return 1
+    fi
+
+    if ! set_path_perm_with_owner "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR" "700" "$CONST_DOCKER_REGISTRY_PROXY_RUN_AS"; then
+        echo_error "Cannot set $CONST_DOCKER_REGISTRY_PROXY_RUN_AS mode 700 on docker registry proxy store directory '$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR'"
+        return 1
+    fi
 
     return 0
 }
@@ -84,6 +90,7 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       --name "\$container_name" \\
       --restart=always \\
       --pull=never \\
+      --user ${CONST_DOCKER_REGISTRY_PROXY_RUN_AS} \\
       -p 127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}:5000 \\
       -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
       -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \\
