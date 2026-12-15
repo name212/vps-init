@@ -7718,8 +7718,10 @@ function docker_container_exists() {
     return 1
 }
 
-# Compare a remote Docker image's config SHA256 against a local image's ID (.Id).
-# Works for both `docker pull` and `docker load` images without pulling layers.
+# Compare a remote Docker image's digest/config SHA256 against a local image.
+# Works for both classic graph-driver Docker (.Id == .config.digest) and
+# containerd image store (.Id / .Descriptor.digest == index or manifest digest),
+# as well as images imported via `docker load`, without pulling layers.
 #
 #   Arguments:
 #     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest").
@@ -7728,7 +7730,7 @@ function docker_container_exists() {
 #          Required.
 #
 #   Return errors:
-#     1 - Config digests do not match, local image is absent, or platform not found in manifest.
+#     1 - Digests do not match, local image is absent, or platform not found in manifest.
 #     255 - Invalid arguments, Docker command failure, or manifest parsing failure.
 # shellcheck disable=SC2329
 function docker_check_image_sha_equal() {
@@ -7745,24 +7747,56 @@ function docker_check_image_sha_equal() {
         return 255
     fi
 
-    local local_info=""
-    local local_id=""
-    local local_os=""
-    local local_arch=""
-    local local_variant=""
-    if ! local_info="$(docker image inspect "$local_image" \
-        --format '{{.Id}}|{{.Os}}|{{.Architecture}}|{{.Variant}}' 2>&1)"; then
+    local local_inspect_json=""
+    if ! local_inspect_json="$(docker image inspect "$local_image" 2>&1)"; then
         echo_warn "local image '$local_image' not found"
         return 1
     fi
 
-    IFS='|' read -r local_id local_os local_arch local_variant <<< "$local_info"
+    local local_info=""
+    local local_id=""
+    local local_descriptor_digest=""
+    local local_os=""
+    local local_arch=""
+    local local_variant=""
+    if ! local_info="$(jq -r '
+        .[0]
+        | [
+            (.Id // ""),
+            (.Descriptor.digest // ""),
+            (.Os // ""),
+            (.Architecture // ""),
+            (.Variant // "")
+        ]
+
+        | join("|")
+    ' <<<"$local_inspect_json" 2>/dev/null)"; then
+        echo_error "Failed to parse local image inspect JSON for '${local_image}'"
+        return 255
+    fi
+
+    IFS='|' read -r local_id local_descriptor_digest local_os local_arch local_variant <<< "$local_info"
     if [[ -z "$local_id" ]]; then
         echo_error "Local image '${local_image}' returned an empty ID"
         return 255
     fi
 
-    local manifest remote_config
+    local local_repo_digests=""
+    local_repo_digests="$(jq -r '.[0].RepoDigests[]? | split("@")[1] // empty' <<<"$local_inspect_json" 2>/dev/null || true)"
+
+    # 1. Fast path for containerd image store: check top-level remote index/manifest digest
+    local remote_top_digest=""
+    if remote_top_digest="$(docker buildx imagetools inspect "$remote_image" --format '{{.Manifest.Digest}}' 2>/dev/null)" && [[ -n "$remote_top_digest" ]]; then
+        if [[ "$remote_top_digest" == "$local_id" || "$remote_top_digest" == "$local_descriptor_digest" ]]; then
+            return 0
+        fi
+        if [[ -n "$local_repo_digests" ]] && grep -qxF "$remote_top_digest" <<< "$local_repo_digests"; then
+            return 0
+        fi
+    fi
+
+    local manifest=""
+    local remote_config=""
     if ! manifest="$(docker manifest inspect "$remote_image" 2>&1)"; then
         echo_error "Failed to inspect remote manifest '${remote_image}': ${manifest}"
         return 255
@@ -7780,7 +7814,7 @@ function docker_check_image_sha_equal() {
     fi
 
     # Case 2: Multi-architecture manifest list / OCI index
-    local platform_digest
+    local platform_digest=""
     if ! platform_digest="$(jq -r \
         --arg os "$local_os" \
         --arg arch "$local_arch" \
@@ -7801,6 +7835,11 @@ function docker_check_image_sha_equal() {
         return 1
     fi
 
+    # Match if local containerd store holds single-platform manifest digest
+    if [[ "$platform_digest" == "$local_id" || "$platform_digest" == "$local_descriptor_digest" ]]; then
+        return 0
+    fi
+
     # Strip tag/digest safely even when registry includes a port (e.g., host:5000/repo:tag)
     local remote_repo="$remote_image"
     remote_repo="${remote_repo%@*}"
@@ -7808,7 +7847,7 @@ function docker_check_image_sha_equal() {
         remote_repo="${remote_repo%:*}"
     fi
 
-    local platform_manifest
+    local platform_manifest=""
     if ! platform_manifest="$(docker manifest inspect "${remote_repo}@${platform_digest}" 2>&1)"; then
         echo_error "Failed to inspect platform manifest '${remote_repo}@${platform_digest}': ${platform_manifest}"
         return 255
@@ -8113,11 +8152,15 @@ CONST_DOCKER_REGISTRY_PROXY_START_SCRIPT="/srv/docker-proxy/start.sh"
 CONST_DOCKER_REGISTRY_PROXY_CONTAINER_NAME="registry-proxy"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_PROXY_PINNED_IMAGE="local/registry-proxy:pinned"
+# nobody:nogroup UID:GID used by the registry proxy container.
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_RUN_AS="65534:65534"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT="5000"
 CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}"
 
-# Create registry proxy directories and set root:root ownership with mode 700.
+# Create registry proxy directories, secure the parent as root:root mode 700,
+# and give the store directory nobody ownership with mode 700 for container writes.
 #
 #   Arguments:
 #     No arguments
@@ -8126,23 +8169,25 @@ CONST_DOCKER_REGISTRY_PROXY_MIRROR_URL="http://127.0.0.1:${CONST_DOCKER_REGISTRY
 #     1 - Directory creation or permission update failed.
 # shellcheck disable=SC2329
 function docker_registry_proxy_prepare_dirs() {
-    local -a proxy_dirs=(
-        "$CONST_DOCKER_REGISTRY_PROXY_DIR"
-        "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"
-    )
-    local proxy_dir=""
+    if ! mkdir -p "$CONST_DOCKER_REGISTRY_PROXY_DIR"; then
+        echo_error "Cannot create docker registry proxy directory '$CONST_DOCKER_REGISTRY_PROXY_DIR'"
+        return 1
+    fi
 
-    for proxy_dir in "${proxy_dirs[@]}"; do
-        if ! mkdir -p "$proxy_dir"; then
-            echo_error "Cannot create docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
+    if ! set_only_root_perm_for_path "$CONST_DOCKER_REGISTRY_PROXY_DIR"; then
+        echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$CONST_DOCKER_REGISTRY_PROXY_DIR'"
+        return 1
+    fi
 
-        if ! set_only_root_perm_for_path "$proxy_dir"; then
-            echo_error "Cannot set root:root mode 700 on docker registry proxy directory '$proxy_dir'"
-            return 1
-        fi
-    done
+    if ! mkdir -p "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR"; then
+        echo_error "Cannot create docker registry proxy store directory '$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR'"
+        return 1
+    fi
+
+    if ! set_path_perm_with_owner "$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR" "700" "$CONST_DOCKER_REGISTRY_PROXY_RUN_AS"; then
+        echo_error "Cannot set $CONST_DOCKER_REGISTRY_PROXY_RUN_AS mode 700 on docker registry proxy store directory '$CONST_DOCKER_REGISTRY_PROXY_STORE_DIR'"
+        return 1
+    fi
 
     return 0
 }
@@ -8181,6 +8226,7 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       --name "\$container_name" \\
       --restart=always \\
       --pull=never \\
+      --user ${CONST_DOCKER_REGISTRY_PROXY_RUN_AS} \\
       -p 127.0.0.1:${CONST_DOCKER_REGISTRY_PROXY_MIRROR_PORT}:5000 \\
       -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
       -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \\
@@ -10520,10 +10566,51 @@ function cmd_virtualbox_init_vm_itself_help() {
 
 # End vps-init/src/include/cmd_03_virtualbox_init_vm_itself.sh
 
-# Start vps-init/src/include/phase_01_upgrade_pkgs.sh
+# Start vps-init/src/include/phase_01_remove_upgrade.sh
 
 # shellcheck disable=SC2034
-PHASES_WITH_INDEX["upgrade_pkgs"]="01"
+PHASES_WITH_INDEX["remove_upgrade"]="01"
+
+# shellcheck disable=SC2329
+function phase_remove_upgrade_run() {
+    echo_info "Remove unattended upgrades..."
+
+    if ! remove_packages "unattended-upgrades"; then
+        return 1 
+    fi
+
+    local -a timers=("apt-daily.timer" "apt-daily-upgrade.timer")
+
+    echo_info "Stop and disable timers ${timers[*]} ..."
+
+    if ! disable_and_stop_services "${timers[@]}"; then
+        echo_error "Cannot stop and disable timers '${timers[*]}'"
+        return 1
+    fi
+
+    echo_info "Unattended upgrades removed!"
+    return 0
+}
+
+# shellcheck disable=SC2329
+function phase_remove_upgrade_help() {
+    echo -n "
+    Remove unattended upgrades.
+    No options.
+"
+}
+
+# shellcheck disable=SC2329
+function phase_remove_upgrade_disable_env() {
+    echo -n "DISABLE_REMOVE_UPGRADE"
+}
+
+# End vps-init/src/include/phase_01_remove_upgrade.sh
+
+# Start vps-init/src/include/phase_02_upgrade_pkgs.sh
+
+# shellcheck disable=SC2034
+PHASES_WITH_INDEX["upgrade_pkgs"]="02"
 
 # shellcheck disable=SC2329
 function phase_upgrade_pkgs_run() {
@@ -10550,12 +10637,12 @@ function phase_upgrade_pkgs_disable_env() {
     echo -n "DISABLE_UPGRADE_ALL"
 }
 
-# End vps-init/src/include/phase_01_upgrade_pkgs.sh
+# End vps-init/src/include/phase_02_upgrade_pkgs.sh
 
-# Start vps-init/src/include/phase_02_base_pkgs.sh
+# Start vps-init/src/include/phase_03_base_pkgs.sh
 
 # shellcheck disable=SC2034
-PHASES_WITH_INDEX["base_pkgs"]="02"
+PHASES_WITH_INDEX["base_pkgs"]="03"
 
 # shellcheck disable=SC2329
 function phase_base_pkgs_run() {
@@ -10621,48 +10708,7 @@ function phase_base_pkgs_disable_env() {
     echo -n ""
 }
 
-# End vps-init/src/include/phase_02_base_pkgs.sh
-
-# Start vps-init/src/include/phase_03_remove_upgrade.sh
-
-# shellcheck disable=SC2034
-PHASES_WITH_INDEX["remove_upgrade"]="03"
-
-# shellcheck disable=SC2329
-function phase_remove_upgrade_run() {
-    echo_info "Remove unattended upgrades..."
-
-    if ! remove_packages "unattended-upgrades"; then
-        return 1 
-    fi
-
-    local -a timers=("apt-daily.timer" "apt-daily-upgrade.timer")
-
-    echo_info "Stop and disable timers ${timers[*]} ..."
-
-    if ! disable_and_stop_services "${timers[@]}"; then
-        echo_error "Cannot stop and disable timers '${timers[*]}'"
-        return 1
-    fi
-
-    echo_info "Unattended upgrades removed!"
-    return 0
-}
-
-# shellcheck disable=SC2329
-function phase_remove_upgrade_help() {
-    echo -n "
-    Remove unattended upgrades.
-    No options.
-"
-}
-
-# shellcheck disable=SC2329
-function phase_remove_upgrade_disable_env() {
-    echo -n "DISABLE_REMOVE_UPGRADE"
-}
-
-# End vps-init/src/include/phase_03_remove_upgrade.sh
+# End vps-init/src/include/phase_03_base_pkgs.sh
 
 # Start vps-init/src/include/phase_04_add_users.sh
 

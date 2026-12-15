@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 # shellcheck disable=SC2034
-PHASES_WITH_INDEX["upgrade_pkgs"]="01"
+PHASES_WITH_INDEX["upgrade_pkgs"]="02"
 
 # shellcheck disable=SC2329
 function phase_upgrade_pkgs_run() {

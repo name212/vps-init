@@ -169,9 +169,10 @@ function docker_container_exists() {
     return 1
 }
 
-# Compare a remote Docker image's config SHA256 against a local image's ID (.Id).
-# Works for both `docker pull` and `docker load` images without pulling layers.
-# Local inspect JSON is parsed with jq because .Variant is absent on some Docker versions.
+# Compare a remote Docker image's digest/config SHA256 against a local image.
+# Works for both classic graph-driver Docker (.Id == .config.digest) and
+# containerd image store (.Id / .Descriptor.digest == index or manifest digest),
+# as well as images imported via `docker load`, without pulling layers.
 #
 #   Arguments:
 #     $1 - Remote image reference (e.g., "registry:2", "ghcr.io/org/app:v1", "localhost:5000/app:latest").
@@ -180,7 +181,7 @@ function docker_container_exists() {
 #          Required.
 #
 #   Return errors:
-#     1 - Config digests do not match, local image is absent, or platform not found in manifest.
+#     1 - Digests do not match, local image is absent, or platform not found in manifest.
 #     255 - Invalid arguments, Docker command failure, or manifest parsing failure.
 # shellcheck disable=SC2329
 function docker_check_image_sha_equal() {
@@ -198,37 +199,55 @@ function docker_check_image_sha_equal() {
     fi
 
     local local_inspect_json=""
-    local local_info=""
-    local local_id=""
-    local local_os=""
-    local local_arch=""
-    local local_variant=""
     if ! local_inspect_json="$(docker image inspect "$local_image" 2>&1)"; then
         echo_warn "local image '$local_image' not found"
         return 1
     fi
 
+    local local_info=""
+    local local_id=""
+    local local_descriptor_digest=""
+    local local_os=""
+    local local_arch=""
+    local local_variant=""
     if ! local_info="$(jq -r '
         .[0]
         | [
             (.Id // ""),
+            (.Descriptor.digest // ""),
             (.Os // ""),
             (.Architecture // ""),
             (.Variant // "")
         ]
+
         | join("|")
     ' <<<"$local_inspect_json" 2>/dev/null)"; then
         echo_error "Failed to parse local image inspect JSON for '${local_image}'"
-        return 1
+        return 255
     fi
 
-    IFS='|' read -r local_id local_os local_arch local_variant <<< "$local_info"
+    IFS='|' read -r local_id local_descriptor_digest local_os local_arch local_variant <<< "$local_info"
     if [[ -z "$local_id" ]]; then
         echo_error "Local image '${local_image}' returned an empty ID"
         return 255
     fi
 
-    local manifest remote_config
+    local local_repo_digests=""
+    local_repo_digests="$(jq -r '.[0].RepoDigests[]? | split("@")[1] // empty' <<<"$local_inspect_json" 2>/dev/null || true)"
+
+    # 1. Fast path for containerd image store: check top-level remote index/manifest digest
+    local remote_top_digest=""
+    if remote_top_digest="$(docker buildx imagetools inspect "$remote_image" --format '{{.Manifest.Digest}}' 2>/dev/null)" && [[ -n "$remote_top_digest" ]]; then
+        if [[ "$remote_top_digest" == "$local_id" || "$remote_top_digest" == "$local_descriptor_digest" ]]; then
+            return 0
+        fi
+        if [[ -n "$local_repo_digests" ]] && grep -qxF "$remote_top_digest" <<< "$local_repo_digests"; then
+            return 0
+        fi
+    fi
+
+    local manifest=""
+    local remote_config=""
     if ! manifest="$(docker manifest inspect "$remote_image" 2>&1)"; then
         echo_error "Failed to inspect remote manifest '${remote_image}': ${manifest}"
         return 255
@@ -246,7 +265,7 @@ function docker_check_image_sha_equal() {
     fi
 
     # Case 2: Multi-architecture manifest list / OCI index
-    local platform_digest
+    local platform_digest=""
     if ! platform_digest="$(jq -r \
         --arg os "$local_os" \
         --arg arch "$local_arch" \
@@ -267,6 +286,11 @@ function docker_check_image_sha_equal() {
         return 1
     fi
 
+    # Match if local containerd store holds single-platform manifest digest
+    if [[ "$platform_digest" == "$local_id" || "$platform_digest" == "$local_descriptor_digest" ]]; then
+        return 0
+    fi
+
     # Strip tag/digest safely even when registry includes a port (e.g., host:5000/repo:tag)
     local remote_repo="$remote_image"
     remote_repo="${remote_repo%@*}"
@@ -274,7 +298,7 @@ function docker_check_image_sha_equal() {
         remote_repo="${remote_repo%:*}"
     fi
 
-    local platform_manifest
+    local platform_manifest=""
     if ! platform_manifest="$(docker manifest inspect "${remote_repo}@${platform_digest}" 2>&1)"; then
         echo_error "Failed to inspect platform manifest '${remote_repo}@${platform_digest}': ${platform_manifest}"
         return 255
