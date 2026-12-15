@@ -10,6 +10,16 @@ CONST_DOCKER_ADDITIONAL_PACKAGES_ARG="--docker-install-additional-packages"
 # shellcheck disable=SC2034
 CONST_DOCKER_ADDITIONAL_PACKAGES_ENV="DOCKER_ADDITIONAL_PACKAGES"
 
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_ARG="--docker-registry-proxy"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_ENV="DOCKER_REGISTRY_PROXY"
+
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG="--docker-registry-proxy-configure"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_CONFIGURE_ENV="DOCKER_REGISTRY_CONFIGURE"
+
 # shellcheck disable=SC2329
 function install_docker_via_apt() {
     local packages=(
@@ -111,6 +121,20 @@ function phase_docker_run() {
         return 1
     fi
 
+    local registry_proxy_tag=""
+    if ! registry_proxy_tag="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_ARG" "$CONST_DOCKER_REGISTRY_PROXY_ENV" "$@")"; then
+        echo_error "Cannot parse docker registry proxy tag"
+        return 1
+    fi
+
+    local registry_proxy_configure="false"
+    if arg_flag_is_set "$CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG" "$CONST_DOCKER_REGISTRY_CONFIGURE_ENV" "$@"; then
+        registry_proxy_configure="true"
+    fi
+
+    local not_ask=""
+    not_ask="$(parse_not_ask "$@")"
+
     local -a docker_additional_pkgs=()
 
     if ! str_empty "$additional_packages_str"; then
@@ -141,6 +165,11 @@ function phase_docker_run() {
     fi 
 
     echo_info "Docker installed!"
+
+    if ! docker_registry_proxy_apply "$registry_proxy_tag" "$registry_proxy_configure" "$not_ask"; then
+        echo_error "Cannot apply docker registry proxy configuration"
+        return 1
+    fi
 }
 
 # shellcheck disable=SC2329
@@ -153,6 +182,17 @@ function phase_docker_help() {
       install additional packages for docker (for example luci-app-dockerman for OpenWRT)
       Optional.
       Can be provided with env $CONST_DOCKER_ADDITIONAL_PACKAGES_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_ARG TAG
+      Tag of registry image to install as local docker registry proxy (for example 3.1.4)
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG
+      Configure docker daemon registry-mirrors to use docker registry proxy when set to true
+      Any other value removes proxy mirror from docker daemon configuration
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_CONFIGURE_ENV
 "
  }
 

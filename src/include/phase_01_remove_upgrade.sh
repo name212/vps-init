@@ -3,11 +3,16 @@
 set -Eeuo pipefail
 
 # shellcheck disable=SC2034
-PHASES_WITH_INDEX["remove_upgrade"]="03"
+PHASES_WITH_INDEX["remove_upgrade"]="01"
 
 # shellcheck disable=SC2329
 function phase_remove_upgrade_run() {
     echo_info "Remove unattended upgrades..."
+
+    if ! apt_stop_unattended_upgrades; then
+        echo_error "Cannot stop apt unattended upgrades"
+        return 1
+    fi
 
     if ! remove_packages "unattended-upgrades"; then
         return 1 
