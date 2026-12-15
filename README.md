@@ -9,7 +9,7 @@ Compiles into a single self-contained executable (`sync.sh`) that prepares a fre
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.4.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.5.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
@@ -24,8 +24,10 @@ git submodule add git@github.com:name212/vps-init.git vps-init
   ```Makefile
   include $(CURDIR)/vps-init/include.mk.full.inc
 
+  VPS_INIT_DIR = $(CURDIR)/vps-init
+
   export HELP_LIBRARIES_FIRST = true
-  export HELP_LIBRARIES_OUT = $(CURDIR)/vps-init,$(CURDIR)/vps-init/lib-bash
+  export HELP_LIBRARIES_OUT = $(VPS_INIT_DIR),$(VPS_INIT_DIR)/lib-bash
 
   LIB_BASH_MAIN_FILE = sync.sh
 
@@ -33,7 +35,7 @@ git submodule add git@github.com:name212/vps-init.git vps-init
 
   build: lib-bash/build/main ## Build sync.sh
 
-  tests/run: export LIB_FILE = $(CURDIR)/vps-init/lib-bash/lib.sh
+  tests/run: export LIB_FILE = $(VPS_INIT_DIR)/lib-bash/lib.sh
   tests/run: export INCLUDE_DIR = src/include
   tests/run: lib-bash/build/main lib-bash/tests/run ## Run vps-init tests
     @##~ RUN_ONLY=FILENAME - Run only one test file. Optional.
@@ -43,10 +45,11 @@ git submodule add git@github.com:name212/vps-init.git vps-init
 
   ##@ Upgrade submodules
 
-  repo/upgrade/vps-init: lib-bash/upgrade/module ## Upgrade vps-init submodule
-  @##~ CHECKOUT_TO=GIT_REF_OR_TAG - if passed checkout to passed ref, otherwise to latest tag
+  repo/upgrade/vps-init: ## Upgrade vps-init submodule
+  	@##~ CHECKOUT_TO=GIT_REF_OR_TAG - if passed checkout to passed ref, otherwise to latest tag
   	@${INCLUDE_MAKEFILE_GIT_MODULE} \
-  	update_submodule_to_latest "$(CURDIR/vps-init)" "vps-init" "$${CHECKOUT_TO:-}"
+  	update_submodule_to_latest "$(VPS_INIT_DIR)" "vps-init" "$${CHECKOUT_TO:-}"; \
+  	exit $$?
 
   .PHONY: build tests/run tests/keep-files/run repo/upgrade/vps-init
   ```
@@ -55,6 +58,21 @@ git submodule add git@github.com:name212/vps-init.git vps-init
   ```bash
   make repo/upgrade/vps-init
   ```
+
+- add include file to your `Makefile`:
+  - with all submodules:
+    ```Makefile
+    include $(CURDIR)/vps-init/include.mk.full.inc
+
+    ...
+    ```
+  - only `vps-init` module:
+    ```Makefile
+    include $(CURDIR)/makefile-git-crypt/include.mk.full.inc
+    include $(CURDIR)/vps-init/include.mk.inc
+
+    ...
+    ```
 
 ## Upgrade
 
