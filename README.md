@@ -367,6 +367,10 @@ This command waiting for user init vm and run cleanup (stop vm, remove init opti
          Optional. 
   * Also forwards all standard phase options (`--config`, `--not-ask`, user/hostname/sshd/docker options, etc.) into the VM.
 
+### `upgrage-pkgs`
+Upgrade all installed OS packages. After a successful upgrade, checks the running kernel version against the latest installed kernel version and asks to reboot when they differ. Also checks running and installed `sshd` versions and asks to restart `sshd` when they differ. Declining reboot or `sshd` restart does not fail the command; it fails only when the package upgrade fails.
+* **Options**: No command-specific options. Global options such as `--not-ask` are supported.
+
 ### `virtualbox_init_vm_itself`
 Init virtualbox vm itself.
 This command SHOULD run in vm!
@@ -399,7 +403,7 @@ vps-init/
 │   ├── main.sh                      # Minimal idempotent entrypoint calling main "\$@"
 │   └── include/
 │       ├── 99_phase_base_sshd_*.sh  # Shared sshd config/systemd/rollback helpers
-│       ├── cmd_01..03_*.sh          # Standalone subcommands
+│       ├── cmd_01..04_*.sh          # Standalone subcommands
 │       └── phase_01..99_*.sh        # Ordered initialization phases
 ├── Makefile                         # Project build, test, and submodule upgrade targets
 └── sync.sh                          # Compiled standalone executable bundle
