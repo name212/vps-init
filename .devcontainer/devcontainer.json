@@ -1,6 +1,6 @@
 {
   "name": "Bash & Agent Sandbox",
-  "image": "nmit212/dev-container@sha256:b7b29cdfefa8c25f72a43dfda026894af348b510017147e9173696e3a93afb60",
+  "image": "nmit212/dev-container@sha256:16bf79009b5651564deab721081ee5960f838b0d2d672e109b9d747f3e68c5e6",
   "customizations": {
     "vscode": {
       "extensions": [

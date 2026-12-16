@@ -246,3 +246,118 @@ function sshd_has_authorized_keys_for_non_rot_users() {
 
     return 0
 }
+# Extract the sshd version line from sshd version output.
+# Writes the normalized version string to stdout without a trailing newline.
+#
+#   Arguments:
+#     $1 - Raw sshd version output.
+#          Required.
+#
+#   Return errors:
+#     Always returns 0.
+# shellcheck disable=SC2329
+function __sshd_extract_version_from_output() {
+    local raw_out="${1:-}"
+
+    if str_empty "$raw_out"; then
+        echo -n ""
+        return 0
+    fi
+
+    local first_line="${raw_out%%$'\n'*}"
+    first_line="$(trim_spaces "$first_line")"
+    first_line="${first_line%%,*}"
+    first_line="$(trim_spaces "$first_line")"
+
+    echo -n "$first_line"
+    return 0
+}
+
+# Get the version of the installed sshd binary.
+# Writes the version string to stdout without a trailing newline.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Cannot get installed sshd path or version.
+# shellcheck disable=SC2329
+function get_installed_sshd_version() {
+    local sshd_bin=""
+    if ! sshd_bin="$(sshd_full_path)"; then
+        echo_error "Cannot get installed sshd path"
+        return 1
+    fi
+
+    local version_out=""
+    version_out="$("$sshd_bin" -V 2>&1)" || true
+
+    local sshd_version=""
+    sshd_version="$(__sshd_extract_version_from_output "$version_out")"
+
+    if str_empty "$sshd_version"; then
+        echo_error "Cannot get installed sshd version"
+        return 1
+    fi
+
+    echo -n "$sshd_version"
+    return 0
+}
+
+# Get the version of the currently running sshd process.
+# Executes the binary referenced by /proc/PID/exe to get the version of the
+# process image before package upgrade replaced the binary on disk.
+# Writes the version string to stdout without a trailing newline.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Running sshd process not found or its version cannot be resolved.
+# shellcheck disable=SC2329
+function get_running_sshd_version() {
+    local ps_out=""
+    if ! ps_out="$(ps -eo pid=,comm=)"; then
+        echo_error "Cannot list processes for running sshd version"
+        return 1
+    fi
+
+    local pids_raw=""
+    if ! pids_raw="$(awk '$2 == "sshd" { print $1 }' <<< "$ps_out")"; then
+        echo_error "Cannot parse sshd pids"
+        return 1
+    fi
+
+    if str_empty "$pids_raw"; then
+        echo_error "Running sshd process not found"
+        return 1
+    fi
+
+    local pid=""
+    while IFS= read -r pid; do
+        if str_empty "$pid"; then
+            continue
+        fi
+
+        local exe_path="/proc/${pid}/exe"
+        if [ ! -e "$exe_path" ]; then
+            continue
+        fi
+
+        local version_out=""
+        version_out="$("$exe_path" -V 2>&1)" || true
+
+        local sshd_version=""
+        sshd_version="$(__sshd_extract_version_from_output "$version_out")"
+
+        if [[ "$sshd_version" != OpenSSH* ]]; then
+            continue
+        fi
+
+        echo -n "$sshd_version"
+        return 0
+    done <<< "$pids_raw"
+
+    echo_error "Cannot get running sshd version"
+    return 1
+}
