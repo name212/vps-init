@@ -69,6 +69,23 @@ function __cmd_upgrade_pkgs_run() {
     fi
     echo_info "All packages upgraded!"
 
+    echo_info "Disk usage for / before cleanup:"
+    if ! df -h /; then
+        echo_warn "Cannot get disk usage for /"
+    fi
+
+    echo_info "Cleanup packages cache..."
+    if ! cleanup_packages_cache; then
+        echo_warn "Cannot cleanup packages cache. Continue..."
+    else
+        echo_info "Packages cache cleaned!"
+        echo_info "Disk usage for / after cleanup:"
+        
+        if ! df -h /; then
+            echo_warn "Cannot get disk usage for /"
+        fi
+    fi
+
     local running_kernel_version=""
     if ! running_kernel_version="$(get_running_kernel_version)"; then
         echo_warn "Cannot get current running kernel version. Skip kernel check"
@@ -125,9 +142,12 @@ function cmd_upgrade_pkgs_run() {
 # shellcheck disable=SC2329
 function cmd_upgrade_pkgs_help() {
     echo -n "
-    Upgrade all packages. If upgrade succeeds, check running and latest installed
-    kernel versions and suggest reboot if they differ. Also check running and
-    installed sshd versions and suggest sshd restart if they differ.
+    Upgrade all packages. If upgrade succeeds, print disk usage for /, cleanup
+    packages cache, and print disk usage for / again. Cache cleanup failure is
+    reported as a warning and does not fail the command. Also check running and
+    latest installed kernel versions and suggest reboot if they differ. Also
+    check running and installed sshd versions and suggest sshd restart if they
+    differ.
     No command options.
 "
 }
