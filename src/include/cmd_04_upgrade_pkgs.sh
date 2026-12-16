@@ -69,12 +69,13 @@ function __cmd_upgrade_pkgs_run() {
     fi
     echo_info "All packages upgraded!"
 
+    echo_info "Cleanup packages cache..."
+
     echo_info "Disk usage for / before cleanup:"
     if ! df -h /; then
         echo_warn "Cannot get disk usage for /"
     fi
 
-    echo_info "Cleanup packages cache..."
     if ! cleanup_packages_cache; then
         echo_warn "Cannot cleanup packages cache. Continue..."
     else
@@ -87,10 +88,20 @@ function __cmd_upgrade_pkgs_run() {
     fi
 
     echo_info "Autoremove no longer required packages..."
+
+    echo_info "Disk usage for / before cleanup:"
+    if ! df -h /; then
+        echo_warn "Cannot get disk usage for /"
+    fi
+
     if ! autoremove_packages "$not_ask"; then
         echo_warn "Cannot autoremove packages. Continue..."
     else
         echo_info "No longer required packages autoremoved!"
+
+        if ! df -h /; then
+            echo_warn "Cannot get disk usage for /"
+        fi
     fi
 
     local running_kernel_version=""
@@ -150,8 +161,9 @@ function cmd_upgrade_pkgs_run() {
 function cmd_upgrade_pkgs_help() {
     echo -n "
     Upgrade all packages. If upgrade succeeds, print disk usage for /, cleanup
-    packages cache, and print disk usage for / again, then autoremove no longer
-    required packages. Cache cleanup and autoremove failures are reported as
+    packages cache, and print disk usage for / again (and autoremove), 
+    then autoremove no longer required packages. 
+    Cache cleanup and autoremove failures are reported as
     warnings and do not fail the command. Also check running and latest installed
     kernel versions and suggest reboot if they differ. Also check running and
     installed sshd versions and suggest sshd restart if they differ.
