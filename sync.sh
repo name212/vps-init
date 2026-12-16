@@ -2890,6 +2890,37 @@ function apk_remove() {
     return 0
 }
 
+# Check for apk packages that were automatically installed and are no longer required.
+# apk does not support the "no longer required" package state, so this is a no-op
+# that writes nothing to stdout.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     0 - Always succeeds.
+# shellcheck disable=SC2329
+function apk_get_autoremove_packages() {
+    return 0
+}
+
+# Remove apk packages that were automatically installed and are no longer required.
+# apk does not support the "no longer required" package state, so this is a no-op
+# that returns without error.
+#
+#   Arguments:
+#     $1 - Not-ask marker. Ignored.
+#          Optional. Default: ""
+#
+#   Return errors:
+#     0 - Always succeeds.
+# shellcheck disable=SC2329
+function apk_autoremove() {
+    local not_ask="${1:-}"
+    echo_debug "apk does not support autoremove (not_ask='${not_ask}'), skip"
+    return 0
+}
+
 # Clean apk package cache
 #
 #   Arguments:
@@ -2955,6 +2986,110 @@ function apt_remove() {
         return 1
     fi
 
+    return 0
+}
+
+# Check for apt packages that were automatically installed and are no longer required.
+# Writes newline-separated package names to stdout without a trailing newline.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Cannot simulate apt autoremove or parse its output.
+# shellcheck disable=SC2329
+function apt_get_autoremove_packages() {
+    local simulate_out=""
+    if ! simulate_out="$(LC_ALL=C apt -s autoremove 2>/dev/null)"; then
+        echo_error "Cannot check packages for apt autoremove!"
+        return 1
+    fi
+
+    local packages=""
+    if ! packages="$(printf '%s\n' "$simulate_out" | awk '
+        /^The following packages will be REMOVED:/ {
+            collecting = "true"
+            next
+        }
+        collecting == "true" {
+            if ($0 ~ /^[[:space:]]+[^[:space:]]/) {
+                for (i = 1; i <= NF; i++) {
+                    print $i
+                }
+                next
+            }
+            collecting = "false"
+            if (NF > 0) {
+                exit
+            }
+        }
+    ')"; then
+        echo_error "Cannot parse apt autoremove packages!"
+        return 1
+    fi
+
+    echo -n "$packages"
+    return 0
+}
+
+# Remove apt packages that were automatically installed and are no longer required.
+# Checks whether such packages exist first and asks the user before removing them
+# unless the not-ask marker CONST_NOT_ASK_VAL is passed as the first argument.
+# Disallowing removal is not an error.
+#
+#   Arguments:
+#     $1 - Not-ask marker (CONST_NOT_ASK_VAL) to remove without asking user.
+#          Optional. Default: CONST_ASK_VAL
+#
+#   Return errors:
+#     1 - Cannot detect packages for autoremove or apt autoremove failed.
+#     254 - Cannot read user answer.
+#     255 - User answer timeout expired.
+# shellcheck disable=SC2329
+function apt_autoremove() {
+    local not_ask="${1:-$CONST_ASK_VAL}"
+
+    local packages_str=""
+    if ! packages_str="$(apt_get_autoremove_packages)"; then
+        return 1
+    fi
+
+    local -a packages=()
+    local pkg_name=""
+    while IFS= read -r pkg_name; do
+        pkg_name="$(trim_spaces "$pkg_name")"
+        if ! str_empty "$pkg_name"; then
+            packages+=("$pkg_name")
+        fi
+    done <<< "$packages_str"
+
+    if is_array_empty "packages"; then
+        echo_debug "No apt packages to autoremove"
+        return 0
+    fi
+
+    echo_info "The following packages were automatically installed and are no longer required:"
+    echo_info "  ${packages[*]}"
+
+    local ask_ret_code="0"
+    if ask_user "Remove packages '${packages[*]}'?" "$not_ask"; then
+        true
+    else
+        ask_ret_code="$?"
+        if num_eq "$ask_ret_code" "1"; then
+            echo_info "Skip removing packages"
+            return 0
+        fi
+        echo_error "Cannot ask user about removing packages"
+        return "$ask_ret_code"
+    fi
+
+    if ! apt autoremove -y; then
+        echo_error "Cannot run apt autoremove!"
+        return 1
+    fi
+
+    echo_info "Packages removed"
     return 0
 }
 
@@ -3135,6 +3270,36 @@ function check_packages_installed() {
         return 1
     fi
     
+    return 0
+}
+
+# Check for automatically installed packages that are no longer required and
+# ask the user whether to remove them. Disallowing removal is not an error.
+# For package managers that do not support the "no longer required" state,
+# does nothing and returns 0.
+#
+#   Arguments:
+#     $1 - Not-ask marker (CONST_NOT_ASK_VAL) to remove packages without asking user.
+#          Optional. Default: CONST_ASK_VAL
+#
+#   Return errors:
+#     1 - Cannot resolve package manager command, detect packages, or remove packages.
+#     254 - Cannot read user answer.
+#     255 - User answer timeout expired.
+# shellcheck disable=SC2329
+function autoremove_packages() {
+    local not_ask="${1:-$CONST_ASK_VAL}"
+
+    local autoremove_fun=""
+    if ! autoremove_fun="$(get_package_cmd autoremove)"; then
+        return 1
+    fi
+
+    if ! "$autoremove_fun" "$not_ask"; then
+        echo_error "Cannot autoremove packages!"
+        return 1
+    fi
+
     return 0
 }
 
@@ -11010,6 +11175,13 @@ function __cmd_upgrade_pkgs_run() {
         fi
     fi
 
+    echo_info "Autoremove no longer required packages..."
+    if ! autoremove_packages "$not_ask"; then
+        echo_warn "Cannot autoremove packages. Continue..."
+    else
+        echo_info "No longer required packages autoremoved!"
+    fi
+
     local running_kernel_version=""
     if ! running_kernel_version="$(get_running_kernel_version)"; then
         echo_warn "Cannot get current running kernel version. Skip kernel check"
@@ -11067,11 +11239,11 @@ function cmd_upgrade_pkgs_run() {
 function cmd_upgrade_pkgs_help() {
     echo -n "
     Upgrade all packages. If upgrade succeeds, print disk usage for /, cleanup
-    packages cache, and print disk usage for / again. Cache cleanup failure is
-    reported as a warning and does not fail the command. Also check running and
-    latest installed kernel versions and suggest reboot if they differ. Also
-    check running and installed sshd versions and suggest sshd restart if they
-    differ.
+    packages cache, and print disk usage for / again, then autoremove no longer
+    required packages. Cache cleanup and autoremove failures are reported as
+    warnings and do not fail the command. Also check running and latest installed
+    kernel versions and suggest reboot if they differ. Also check running and
+    installed sshd versions and suggest sshd restart if they differ.
     No command options.
 "
 }
