@@ -9,7 +9,7 @@ Compiles into a single self-contained executable (`sync.sh`) that prepares a fre
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.8.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.9.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
@@ -368,7 +368,7 @@ This command waiting for user init vm and run cleanup (stop vm, remove init opti
   * Also forwards all standard phase options (`--config`, `--not-ask`, user/hostname/sshd/docker options, etc.) into the VM.
 
 ### `upgrade_pkgs`
-Upgrade all installed OS packages. After a successful upgrade, prints disk usage for `/`, cleans the package manager cache, prints disk usage for `/` again, and autoremoves no longer required packages. Cache cleanup and autoremove failures are reported as warnings and do not fail the command. Then checks the running kernel version against the latest installed kernel version and asks to reboot when they differ. Also checks running and installed `sshd` versions and asks to restart `sshd` when they differ. Declining reboot or `sshd` restart does not fail the command; it fails only when the package upgrade fails.
+Upgrade all installed OS packages. After a successful upgrade, prints disk usage for `/`, cleans the package manager cache and autoremove, prints disk usage for `/` again, and autoremoves no longer required packages. Cache cleanup and autoremove failures are reported as warnings and do not fail the command. Then checks the running kernel version against the latest installed kernel version and asks to reboot when they differ. Also checks running and installed `sshd` versions and asks to restart `sshd` when they differ. Declining reboot or `sshd` restart does not fail the command; it fails only when the package upgrade fails.
 * **Options**: No command-specific options. Global options such as `--not-ask` are supported.
 
 ### `virtualbox_init_vm_itself`
