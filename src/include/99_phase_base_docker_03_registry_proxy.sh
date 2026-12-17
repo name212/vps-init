@@ -59,14 +59,36 @@ function docker_registry_proxy_prepare_dirs() {
 # Write the executable registry proxy start script and set root:root mode 700.
 #
 #   Arguments:
-#     $1 - Value returned by parse_not_ask used by sync_file_content.
+#     $1 - Docker registry proxy username for upstream registry authentication.
+#          Optional. Default: ""
+#     $2 - Docker registry proxy token (password) for upstream registry authentication.
+#          Optional. Default: ""
+#     $3 - Value returned by parse_not_ask used by sync_file_content.
 #          Optional. Default: "false"
 #
 #   Return errors:
-#     1 - Start script sync or permission update failed.
+#     1 - Username is set without token, or start script sync or permission update failed.
 # shellcheck disable=SC2329
 function docker_registry_proxy_sync_start_script() {
-    local not_ask="${1:-false}"
+    local proxy_username="${1:-}"
+    local proxy_token="${2:-}"
+    local not_ask="${3:-false}"
+
+    if ! str_empty "$proxy_username" && str_empty "$proxy_token"; then
+        echo_error "Docker registry proxy token is required when username is set"
+        return 1
+    fi
+
+    local registry_proxy_username_env=""
+    local registry_proxy_password_env=""
+    if ! str_empty "$proxy_username" && ! str_empty "$proxy_token"; then
+        local escaped_username=""
+        local escaped_password=""
+        printf -v escaped_username '%q' "$proxy_username"
+        printf -v escaped_password '%q' "$proxy_token"
+        registry_proxy_username_env="-e REGISTRY_PROXY_USERNAME=${escaped_username}"
+        registry_proxy_password_env="-e REGISTRY_PROXY_PASSWORD=${escaped_password}"
+    fi
 
     local script_content=""
     script_content="$(
@@ -95,6 +117,8 @@ if ! docker container inspect "\$container_name" >/dev/null 2>&1; then
       -v ${CONST_DOCKER_REGISTRY_PROXY_STORE_DIR}:/var/lib/registry \\
       -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \\
       -e REGISTRY_STORAGE_DELETE_ENABLED=true \\
+      ${registry_proxy_username_env} \\
+      ${registry_proxy_password_env} \\
       "\$image_tag"
   exit \$?
 fi
@@ -123,7 +147,11 @@ __DOCKER_REGISTRY_PROXY_START_SCRIPT__
 #          Required.
 #     $2 - Skip image pull/save. Pass "true" to skip image sync.
 #          Optional. Default: "false"
-#     $3 - Value returned by parse_not_ask used by sync_file_content.
+#     $3 - Docker registry proxy username for upstream registry authentication.
+#          Optional. Default: ""
+#     $4 - Docker registry proxy token (password) for upstream registry authentication.
+#          Optional. Default: ""
+#     $5 - Value returned by parse_not_ask used by sync_file_content.
 #          Optional. Default: "false"
 #
 #   Return errors:
@@ -132,7 +160,9 @@ __DOCKER_REGISTRY_PROXY_START_SCRIPT__
 function docker_registry_proxy_pull_and_install() {
     local source_image="${1:-}"
     local skip_sync_image="${2:-false}"
-    local not_ask="${3:-false}"
+    local proxy_username="${3:-}"
+    local proxy_token="${4:-}"
+    local not_ask="${5:-false}"
 
     if str_empty "$source_image"; then
         echo_error "Docker registry proxy image tag is empty"
@@ -151,7 +181,7 @@ function docker_registry_proxy_pull_and_install() {
         fi
     fi
 
-    if ! docker_registry_proxy_sync_start_script "$not_ask"; then
+    if ! docker_registry_proxy_sync_start_script "$proxy_username" "$proxy_token" "$not_ask"; then
         return 1
     fi
 
@@ -182,16 +212,27 @@ function docker_registry_proxy_pull_and_install() {
 #          Optional. Default: ""
 #     $2 - Configure flag value; exact "true" enables proxy mirror.
 #          Optional. Default: "false"
-#     $3 - Value returned by parse_not_ask.
+#     $3 - Docker registry proxy username for upstream registry authentication.
+#          Optional. Default: ""
+#     $4 - Docker registry proxy token (password) for upstream registry authentication.
+#          Optional. Default: ""
+#     $5 - Value returned by parse_not_ask.
 #          Optional. Default: "false"
 #
 #   Return errors:
-#     1 - Registry proxy installation/update or docker daemon config update failed.
+#     1 - Username is set without token, or registry proxy installation/update or docker daemon config update failed.
 # shellcheck disable=SC2329
 function docker_registry_proxy_apply() {
     local proxy_tag="${1:-}"
     local configure="${2:-false}"
-    local not_ask="${3:-false}"
+    local proxy_username="${3:-}"
+    local proxy_token="${4:-}"
+    local not_ask="${5:-false}"
+
+    if ! str_empty "$proxy_username" && str_empty "$proxy_token"; then
+        echo_error "Docker registry proxy token is required when username is set"
+        return 1
+    fi
 
     if str_empty "$proxy_tag"; then
         echo_info "Docker registry proxy tag is not set. Skip registry proxy setup"
@@ -210,7 +251,7 @@ function docker_registry_proxy_apply() {
             skip_sync_image="false"
         fi
 
-        if ! docker_registry_proxy_pull_and_install "$source_image" "$skip_sync_image" "$not_ask"; then
+        if ! docker_registry_proxy_pull_and_install "$source_image" "$skip_sync_image" "$proxy_username" "$proxy_token" "$not_ask"; then
             echo_error "Cannot update docker registry proxy container"
             return 1
         fi
