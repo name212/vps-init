@@ -6975,7 +6975,7 @@ function __sub_args_get_names() {
         return 1
     fi
 
-    if [[ "$yaml_type" != "!!map" ]]; then
+    if [[ "$yaml_type" != "!!map" ]] && [[ "$yaml_type" != "object" ]]; then
         echo_error "sub-args yaml for ${desc} should be dict, but got '${yaml_type}'"
         return 255
     fi
@@ -12806,6 +12806,21 @@ CONST_PREPARE_DIRS_ARG="--prepare-dirs"
 # shellcheck disable=SC2034
 CONST_PREPARE_DIRS_ENV="PREPARE_DIRS"
 
+# Sub-arguments schema for parse_arg_with_sub_args and help_arg_with_sub_args.
+# shellcheck disable=SC2034
+CONST_PREPARE_DIRS_SUB_ARGS_YAML='
+user:
+    dest_dict: prepare_dirs_users
+    is_dict_key: true
+    env: USER
+    validation: validate_arg_not_empty
+    help: user to own the directories
+dirs:
+    dest_dict: prepare_dirs_dirs
+    env: DIRS
+    validation: validate_arg_not_empty  
+    help: comma-separated list of absolute directory paths'
+
 # Extract prepare dirs configuration from ENV variables and CLI arguments
 # into destination associative array (user name -> comma separated dirs list).
 #
@@ -12829,153 +12844,47 @@ function prepare_dirs_extract_configuration() {
 
     local -n prepare_dirs_target_dict="$target_dict_name"
 
-    echo_debug "Try to extract prepare dirs from envs..."
+    # shellcheck disable=SC2034
+    local -A prepare_dirs_users=()
+    # shellcheck disable=SC2034
+    local -A prepare_dirs_dirs=()
+    local -a prepare_dirs_keys=()
 
-    local cur_index="0"
-    while true; do
-        local user_env="${CONST_PREPARE_DIRS_ENV}_${cur_index}_USER"
-        local dirs_env="${CONST_PREPARE_DIRS_ENV}_${cur_index}_DIRS"
+    if ! parse_arg_with_sub_args "${CONST_PREPARE_DIRS_ARG#--}" "$CONST_PREPARE_DIRS_ENV" "$CONST_PREPARE_DIRS_SUB_ARGS_YAML" "prepare_dirs_keys" "$@"; then
+        return 1
+    fi
 
-        local has_user_env="false"
-        if [ -v "$user_env" ]; then
-            has_user_env="true"
-        fi
-
-        local has_dirs_env="false"
-        if [ -v "$dirs_env" ]; then
-            has_dirs_env="true"
-        fi
-
-        if [[ "$has_user_env" == "false" && "$has_dirs_env" == "false" ]]; then
-            echo_debug "No prepare dirs envs with index ${cur_index}. Done getting prepare dirs from envs"
-            break
-        fi
-
-        local env_user=""
-        local env_dirs=""
-        env_user="$(get_env_value_or_default "$user_env" "")"
-        env_dirs="$(get_env_value_or_default "$dirs_env" "")"
-
-        if [ -z "$env_user" ]; then
-            echo_error "User is empty for prepare dirs env '$user_env'"
+    local prep_key=""
+    for prep_key in "${prepare_dirs_keys[@]}"; do
+        if [[ -v prepare_dirs_target_dict["$prep_key"] ]]; then
+            echo_error "User '$prep_key' already present for $CONST_PREPARE_DIRS_ARG!"
             return 1
         fi
 
-        if [[ -v prepare_dirs_target_dict["$env_user"] ]]; then
-            echo_error "User '$env_user' already present for $CONST_PREPARE_DIRS_ARG in envs!"
-            return 1
-        fi
-
-        prepare_dirs_target_dict["$env_user"]="$env_dirs"
-
-        ((cur_index++)) || true
-    done
-
-    echo_debug "Try to extract prepare dirs from args..."
-
-    local cur_dir_arg="0"
-    while [[ $# -gt 0 ]]; do
-        if [[ "${1-}" != "$CONST_PREPARE_DIRS_ARG" ]]; then
-            shift
-            continue
-        fi
-
-        shift
-
-        local arg_user=""
-        local arg_dirs=""
-
-        while [[ $# -gt 0 ]]; do
-            local tok="${1-}"
-
-            if [[ "$tok" == "$CONST_PREPARE_DIRS_ARG" ]]; then
-                break
-            fi
-
-            local after_separator="false"
-            if [[ "$tok" == "--" ]]; then
-                after_separator="true"
-                shift
-
-                if [[ $# -eq 0 ]]; then
-                    echo_error "Sub argument not passed after '--' for $CONST_PREPARE_DIRS_ARG"
-                    return 1
-                fi
-
-                tok="${1-}"
-            fi
-
-            case "$tok" in
-                "--dirs")
-                    shift
-                    if [[ $# -gt 0 ]]; then
-                        local next_val="${1-}"
-                        if [[ "$next_val" != "--" && "$next_val" != "--dirs" && "$next_val" != "--user" && "$next_val" != "$CONST_PREPARE_DIRS_ARG" ]]; then
-                            arg_dirs="$next_val"
-                            shift
-                        fi
-                    fi
-                ;;
-
-                "--user")
-                    shift
-                    if [[ $# -gt 0 ]]; then
-                        local next_val="${1-}"
-                        if [[ "$next_val" != "--" && "$next_val" != "--dirs" && "$next_val" != "--user" && "$next_val" != "$CONST_PREPARE_DIRS_ARG" ]]; then
-                            arg_user="$next_val"
-                            shift
-                        fi
-                    fi
-                ;;
-
-                *)
-                    if [[ "$after_separator" == "true" ]]; then
-                        prepare_dirs_configuration_help
-                        echo_error "Invalid argument for $CONST_PREPARE_DIRS_ARG $tok"
-                        return 1
-                    fi
-
-                    break
-                ;;
-            esac
-        done
-
-        if [ -z "$arg_user" ]; then
-            echo_error "User not found for ${cur_dir_arg} $CONST_PREPARE_DIRS_ARG argument"
-            return 1
-        fi
-
-        if [[ -v prepare_dirs_target_dict["$arg_user"] ]]; then
-            echo_error "User '$arg_user' already present for $CONST_PREPARE_DIRS_ARG!"
-            return 1
-        fi
-
-        prepare_dirs_target_dict["$arg_user"]="$arg_dirs"
-
-        ((cur_dir_arg++)) || true
+        prepare_dirs_target_dict["$prep_key"]="${prepare_dirs_dirs[$prep_key]:-}"
     done
 
     return 0
 }
 
+# Print CLI and ENV usage help for prepare dirs phase.
+#
+#   Arguments:
+#     No arguments
+#
+#   Return errors:
+#     1 - Failed to extract help metadata from sub-args schema.
+#     255 - Invalid sub-args schema for help output.
 # shellcheck disable=SC2329
 function prepare_dirs_configuration_help() {
     echo -n "
-    Prepare directories and set ownership and permissions
-    Options:
-      $CONST_PREPARE_DIRS_ARG -- --dirs 'DIRS_LIST' -- --user 'USER'
-        Create directories, chown them to user and set 700 permission.
-        Can be multiple time.
-        Script parse every own sub arguments while get -- argument
-        Sub args:
-          --dirs - comma separated list directories. required
-          --user - user for chown directories. required
-    You can use next envs for prepare directories.
-    every env should has prefix ${CONST_PREPARE_DIRS_ENV}_\${INDEX} when INDEX index for entry started from 0
-    Envs:
-      ${CONST_PREPARE_DIRS_ENV}_\${INDEX}_DIRS - comma separated list directories
-      ${CONST_PREPARE_DIRS_ENV}_\${INDEX}_USER - user for chown directories
-"
+    Prepare directories and set ownership and permissions."
+
+    if ! help_arg_with_sub_args "${CONST_PREPARE_DIRS_ARG#--}" "$CONST_PREPARE_DIRS_ENV" "$CONST_PREPARE_DIRS_SUB_ARGS_YAML"; then
+        return 1
+    fi
+
+    return 0
 }
 
 # shellcheck disable=SC2329
