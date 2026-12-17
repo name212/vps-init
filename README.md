@@ -9,7 +9,7 @@ Compiles into a single self-contained executable (`sync.sh`) that prepares a fre
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.9.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.10.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
@@ -293,6 +293,17 @@ Installs extra OS packages via the system package manager.
 Disable atop services.
 * **Options**: No phase-specific options.
 * **Disable**: `DISABLE_ATOP=true`
+
+### `20` — `prepare_dirs`
+Creates directories with `mkdir -p`, changes their owner to the specified user (`chown`) and sets `700` permissions on each destination directory.
+* **CLI Options** (repeatable per user; sub-options are delimited by `--`):
+  `--prepare-dirs -- --dirs <comma_separated_dirs> -- --user <user>`
+  * `--dirs` — comma-separated list of absolute directory paths. Required.
+  * `--user` — user to own the directories. Required.
+* **ENV Options** (indexed `0`, `1`, `2`, ...):
+  * `PREPARE_DIRS_${INDEX}_DIRS` — comma-separated list of absolute directory paths.
+  * `PREPARE_DIRS_${INDEX}_USER` — user to own the directories.
+* **Disable**: `DISABLE_PREPARE_DIRS=true`
 
 ### `80` — `gitlab`
 Installs `gitlab-runner` via the official GitLab apt repository script and adds `gitlab-runner` to the `docker` group if Docker is installed.
