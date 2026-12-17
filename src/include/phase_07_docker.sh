@@ -20,6 +20,16 @@ CONST_DOCKER_REGISTRY_PROXY_CONFIGURE_ARG="--docker-registry-proxy-configure"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_CONFIGURE_ENV="DOCKER_REGISTRY_CONFIGURE"
 
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_USERNAME_ARG="--docker-registry-proxy-username"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_USERNAME_ENV="DOCKER_REGISTRY_USERNAME"
+
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_TOKEN_ARG="--docker-registry-proxy-token"
+# shellcheck disable=SC2034
+CONST_DOCKER_REGISTRY_PROXY_TOKEN_ENV="DOCKER_REGISTRY_TOKEN"
+
 # shellcheck disable=SC2329
 function install_docker_via_apt() {
     local packages=(
@@ -132,6 +142,23 @@ function phase_docker_run() {
         registry_proxy_configure="true"
     fi
 
+    local registry_proxy_username=""
+    if ! registry_proxy_username="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_USERNAME_ARG" "$CONST_DOCKER_REGISTRY_PROXY_USERNAME_ENV" "$@")"; then
+        echo_error "Cannot parse docker registry proxy username"
+        return 1
+    fi
+
+    local registry_proxy_token=""
+    if ! registry_proxy_token="$(extract_value_argument_no_validate "$CONST_DOCKER_REGISTRY_PROXY_TOKEN_ARG" "$CONST_DOCKER_REGISTRY_PROXY_TOKEN_ENV" "$@")"; then
+        echo_error "Cannot parse docker registry proxy token"
+        return 1
+    fi
+
+    if ! str_empty "$registry_proxy_username" && str_empty "$registry_proxy_token"; then
+        echo_error "Docker registry proxy token is required when username is set"
+        return 1
+    fi
+
     local not_ask=""
     not_ask="$(parse_not_ask "$@")"
 
@@ -166,7 +193,7 @@ function phase_docker_run() {
 
     echo_info "Docker installed!"
 
-    if ! docker_registry_proxy_apply "$registry_proxy_tag" "$registry_proxy_configure" "$not_ask"; then
+    if ! docker_registry_proxy_apply "$registry_proxy_tag" "$registry_proxy_configure" "$registry_proxy_username" "$registry_proxy_token" "$not_ask"; then
         echo_error "Cannot apply docker registry proxy configuration"
         return 1
     fi
@@ -193,6 +220,17 @@ function phase_docker_help() {
       Any other value removes proxy mirror from docker daemon configuration
       Optional.
       Can be provided with env $CONST_DOCKER_REGISTRY_CONFIGURE_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_USERNAME_ARG USERNAME
+      Username for docker registry proxy authentication
+      Requires $CONST_DOCKER_REGISTRY_PROXY_TOKEN_ARG to be set
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_USERNAME_ENV
+
+    $CONST_DOCKER_REGISTRY_PROXY_TOKEN_ARG TOKEN
+      Token (password) for docker registry proxy authentication
+      Optional.
+      Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_TOKEN_ENV
 "
  }
 

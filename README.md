@@ -9,7 +9,7 @@ Compiles into a single self-contained executable (`sync.sh`) that prepares a fre
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.11.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.12.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
@@ -281,6 +281,8 @@ Installs Docker Engine (`docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-b
       install additional packages for docker (for example `luci-app-dockerman` for OpenWRT).
   * `--docker-registry-proxy TAG` (env `DOCKER_REGISTRY_PROXY`) — Pull `registry:TAG`, run the `registry-proxy` container from `local/registry-proxy:pinned` on `127.0.0.1:5000`, and keep `/srv/docker-proxy/image.tar` updated.
   * `--docker-registry-proxy-configure true` (env `DOCKER_REGISTRY_CONFIGURE`) — Add `http://127.0.0.1:5000` to `registry-mirrors` in `/etc/docker/daemon.json` and restart Docker. When unset or not `true`, remove the proxy mirror entry.
+  * `--docker-registry-proxy-username USERNAME` (env `DOCKER_REGISTRY_USERNAME`) — Username for docker registry proxy authentication. Requires `--docker-registry-proxy-token` / `DOCKER_REGISTRY_TOKEN`.
+  * `--docker-registry-proxy-token TOKEN` (env `DOCKER_REGISTRY_TOKEN`) — Token (password) for docker registry proxy authentication.
 * **Disable**: `DISABLE_DOCKER=true`
 
 ### `08` — `install_additional_pkgs`
