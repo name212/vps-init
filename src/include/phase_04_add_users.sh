@@ -18,8 +18,13 @@ function users_validate_pub_key() {
         return 0
     fi
 
+    if [[ "$ssh_key" == ssh-ed25519* ]]; then
+        echo_info "found ed25519 key string"
+        return 0
+    fi
+
     if [ ! -s "$ssh_key" ]; then
-        echo -n "'$ssh_key' is not file not start string 'ssh-rsa' (rsa pub-key)"
+        echo -n "'$ssh_key' is not file not start string 'ssh-rsa' (rsa pub-key) or 'ssh-ed25519' (ed25519 pub-key)"
         return 1
     fi
 
