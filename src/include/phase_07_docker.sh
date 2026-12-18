@@ -30,6 +30,16 @@ CONST_DOCKER_REGISTRY_PROXY_TOKEN_ARG="--docker-registry-proxy-token"
 # shellcheck disable=SC2034
 CONST_DOCKER_REGISTRY_PROXY_TOKEN_ENV="DOCKER_REGISTRY_TOKEN"
 
+# shellcheck disable=SC2034
+CONST_DOCKER_API_PROXY_VERSION_ARG="--docker-api-proxy-version"
+# shellcheck disable=SC2034
+CONST_DOCKER_API_PROXY_VERSION_ENV="DOCKER_API_PROXY_VERSION"
+
+# shellcheck disable=SC2034
+CONST_DOCKER_API_PROXY_BUNDLE_PATH_ARG="--docker-api-proxy-bundle-path"
+# shellcheck disable=SC2034
+CONST_DOCKER_API_PROXY_BUNDLE_PATH_ENV="DOCKER_API_PROXY_BUNDLE_PATH"
+
 # shellcheck disable=SC2329
 function install_docker_via_apt() {
     local packages=(
@@ -154,6 +164,18 @@ function phase_docker_run() {
         return 1
     fi
 
+    local docker_api_proxy_version=""
+    if ! docker_api_proxy_version="$(extract_value_argument_no_validate "$CONST_DOCKER_API_PROXY_VERSION_ARG" "$CONST_DOCKER_API_PROXY_VERSION_ENV" "$@")"; then
+        echo_error "Cannot parse docker-api-proxy version"
+        return 1
+    fi
+
+    local docker_api_proxy_bundle_path=""
+    if ! docker_api_proxy_bundle_path="$(extract_value_argument_no_validate "$CONST_DOCKER_API_PROXY_BUNDLE_PATH_ARG" "$CONST_DOCKER_API_PROXY_BUNDLE_PATH_ENV" "$@")"; then
+        echo_error "Cannot parse docker-api-proxy bundle path"
+        return 1
+    fi
+
     if ! str_empty "$registry_proxy_username" && str_empty "$registry_proxy_token"; then
         echo_error "Docker registry proxy token is required when username is set"
         return 1
@@ -197,6 +219,11 @@ function phase_docker_run() {
         echo_error "Cannot apply docker registry proxy configuration"
         return 1
     fi
+
+    if ! docker_api_proxy_apply "$docker_api_proxy_version" "$docker_api_proxy_bundle_path"; then
+        echo_error "Cannot apply docker-api-proxy configuration"
+        return 1
+    fi
 }
 
 # shellcheck disable=SC2329
@@ -231,6 +258,16 @@ function phase_docker_help() {
       Token (password) for docker registry proxy authentication
       Optional.
       Can be provided with env $CONST_DOCKER_REGISTRY_PROXY_TOKEN_ENV
+
+    $CONST_DOCKER_API_PROXY_VERSION_ARG VERSION
+      Version of docker-api-proxy to install or upgrade (for example v0.4.0)
+      Optional.
+      Can be provided with env $CONST_DOCKER_API_PROXY_VERSION_ENV
+
+    $CONST_DOCKER_API_PROXY_BUNDLE_PATH_ARG PATH
+      Path to local docker-api-proxy bundle (.tar.gz) file to install
+      Optional.
+      Can be provided with env $CONST_DOCKER_API_PROXY_BUNDLE_PATH_ENV
 "
  }
 
