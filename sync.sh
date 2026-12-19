@@ -1635,6 +1635,11 @@ function is_timeout_exceeded() {
 
 # Start lib-bash/src/include/03_base_system_01_bash_01_base.sh
 
+# shellcheck disable=SC2034
+CONST_ARCH_AMD64="amd64"
+# shellcheck disable=SC2034
+CONST_ARCH_ARM64="arm64"
+
 # shellcheck disable=SC2329
 function trap_all() {
     local fn="${1:-}"
@@ -1802,6 +1807,54 @@ function do_retry_func() {
 
     echo_error "$action failed after $attempts attempts"
     return "$last_ret_code"
+}
+
+# Print normalized release archive architecture name for the current machine.
+# Known architectures are mapped to CONST_ARCH_* constants. If the architecture
+# is unknown and failing is disabled, the raw uname value is printed.
+# Writes the architecture name to stdout without a trailing newline.
+#
+#   Arguments:
+#     $1 - If passed true - fail with error on unknown arch.
+#          Otherwise - print raw arch from uname for unknown arch.
+#          Optional. Default: true
+#
+#   Return errors:
+#     1 - Cannot detect machine architecture or architecture is unsupported when $1 is true.
+# shellcheck disable=SC2329
+function get_system_arch() {
+    local should_fail="${1:-true}"
+    local machine_arch=""
+    if ! machine_arch="$(uname -m)"; then
+        echo_error "Cannot detect machine architecture"
+        return 1
+    fi
+
+    machine_arch="$(trim_spaces "$machine_arch")"
+
+    if [ -z "$machine_arch" ]; then
+        echo_error "Cannot detect machine architecture"
+        return 1
+    fi
+
+    case "$machine_arch" in
+        x86_64|amd64)
+            echo -n "$CONST_ARCH_AMD64"
+            return 0
+            ;;
+        aarch64|arm64)
+            echo -n "$CONST_ARCH_ARM64"
+            return 0
+            ;;
+        *)
+            if [[ "$should_fail" == "true" ]]; then
+                echo_error "Unsupported machine architecture '$machine_arch'"
+                return 1
+            fi
+            echo -n "$machine_arch"
+            return 0
+            ;;
+    esac
 }
 
 # End lib-bash/src/include/03_base_system_01_bash_01_base.sh
@@ -9601,45 +9654,9 @@ function docker_registry_proxy_apply() {
 # Start vps-init/src/include/99_phase_base_docker_04_api_proxy.sh
 
 # shellcheck disable=SC2034
-CONST_DOCKER_API_PROXY_ARCH_AMD64="amd64"
-# shellcheck disable=SC2034
-CONST_DOCKER_API_PROXY_ARCH_ARM64="arm64"
-# shellcheck disable=SC2034
 CONST_DOCKER_API_PROXY_BIN_NAME="docker-api-proxy"
 # shellcheck disable=SC2034
 CONST_DOCKER_API_PROXY_CONFIG_DIR="/etc/docker-api-proxy"
-
-# Print release archive architecture name for the current machine.
-# Returned value is one of CONST_DOCKER_API_PROXY_ARCH_* constants.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Cannot detect machine architecture or architecture is unsupported.
-# shellcheck disable=SC2329
-function docker_api_proxy_arch() {
-    local machine_arch=""
-    if ! machine_arch="$(uname -m)"; then
-        echo_error "Cannot detect machine architecture"
-        return 1
-    fi
-
-    case "$machine_arch" in
-        x86_64|amd64)
-            echo -n "$CONST_DOCKER_API_PROXY_ARCH_AMD64"
-            return 0
-            ;;
-        aarch64|arm64)
-            echo -n "$CONST_DOCKER_API_PROXY_ARCH_ARM64"
-            return 0
-            ;;
-        *)
-            echo_error "Unsupported machine architecture '$machine_arch' for docker-api-proxy"
-            return 1
-            ;;
-    esac
-}
 
 # Print warning shown to the user after first docker-api-proxy installation.
 #
@@ -9655,10 +9672,10 @@ function docker_api_proxy_print_first_install_notice() {
         cat <<__DOCKER_API_PROXY_FIRST_INSTALL_NOTICE__
 Default user notice!!!
 Out of the box, the bundled '/etc/docker-api-proxy/users.conf.yaml'
-only configures the \`Checker\` user (\`healthChecker\` role) with a placeholder token.
+only configures the 'Checker' user ('healthChecker' role) with a placeholder token.
 You must edit '/etc/docker-api-proxy/users.conf.yaml'
 to set strong tokens (minimum 16 characters)
-and add your own users/roles (such as \`composeDeployer\` or \`root\`)
+and add your own users/roles (such as 'composeDeployer' or 'root')
 
 If you change app configuration or users configuration, please restar service:
   systemctl restart docker-api-proxy.service
@@ -9723,7 +9740,7 @@ function docker_api_proxy_install_from_bundle() {
         return 1
     fi
 
-    local install_script="${extract_tmp_dir}/install/install.sh"
+    local install_script="${extract_tmp_dir}/install.sh"
     if ! is_file_path_exists "$install_script"; then
         echo_error "Docker-api-proxy install script '$install_script' not found in bundle '$bundle_path'"
         rm -rf "$extract_tmp_dir" || true
@@ -9809,7 +9826,7 @@ function docker_api_proxy_apply() {
         fi
 
         local arch=""
-        if ! arch="$(docker_api_proxy_arch)"; then
+        if ! arch="$(get_system_arch)"; then
             echo_error "Cannot determine architecture for docker-api-proxy download"
             return 1
         fi

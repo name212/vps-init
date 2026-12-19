@@ -7,38 +7,6 @@ CONST_DOCKER_API_PROXY_BIN_NAME="docker-api-proxy"
 # shellcheck disable=SC2034
 CONST_DOCKER_API_PROXY_CONFIG_DIR="/etc/docker-api-proxy"
 
-# Print release archive architecture name for the current machine.
-# Returned value is one of CONST_DOCKER_API_PROXY_ARCH_* constants.
-#
-#   Arguments:
-#     No arguments
-#
-#   Return errors:
-#     1 - Cannot detect machine architecture or architecture is unsupported.
-# shellcheck disable=SC2329
-function docker_api_proxy_arch() {
-    local machine_arch=""
-    if ! machine_arch="$(uname -m)"; then
-        echo_error "Cannot detect machine architecture"
-        return 1
-    fi
-
-    case "$machine_arch" in
-        x86_64|amd64)
-            echo -n "$CONST_DOCKER_API_PROXY_ARCH_AMD64"
-            return 0
-            ;;
-        aarch64|arm64)
-            echo -n "$CONST_DOCKER_API_PROXY_ARCH_ARM64"
-            return 0
-            ;;
-        *)
-            echo_error "Unsupported machine architecture '$machine_arch' for docker-api-proxy"
-            return 1
-            ;;
-    esac
-}
-
 # Print warning shown to the user after first docker-api-proxy installation.
 #
 #   Arguments:
@@ -53,10 +21,10 @@ function docker_api_proxy_print_first_install_notice() {
         cat <<__DOCKER_API_PROXY_FIRST_INSTALL_NOTICE__
 Default user notice!!!
 Out of the box, the bundled '/etc/docker-api-proxy/users.conf.yaml'
-only configures the \`Checker\` user (\`healthChecker\` role) with a placeholder token.
+only configures the 'Checker' user ('healthChecker' role) with a placeholder token.
 You must edit '/etc/docker-api-proxy/users.conf.yaml'
 to set strong tokens (minimum 16 characters)
-and add your own users/roles (such as \`composeDeployer\` or \`root\`)
+and add your own users/roles (such as 'composeDeployer' or 'root')
 
 If you change app configuration or users configuration, please restar service:
   systemctl restart docker-api-proxy.service
@@ -121,7 +89,7 @@ function docker_api_proxy_install_from_bundle() {
         return 1
     fi
 
-    local install_script="${extract_tmp_dir}/install/install.sh"
+    local install_script="${extract_tmp_dir}/install.sh"
     if ! is_file_path_exists "$install_script"; then
         echo_error "Docker-api-proxy install script '$install_script' not found in bundle '$bundle_path'"
         rm -rf "$extract_tmp_dir" || true
@@ -207,7 +175,7 @@ function docker_api_proxy_apply() {
         fi
 
         local arch=""
-        if ! arch="$(docker_api_proxy_arch)"; then
+        if ! arch="$(get_system_arch)"; then
             echo_error "Cannot determine architecture for docker-api-proxy download"
             return 1
         fi
