@@ -9,7 +9,7 @@ Compiles into a single self-contained executable (`sync.sh`) that prepares a fre
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.12.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.13.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
