@@ -45,56 +45,33 @@ CONST_NVIDIA_CDI_SPEC_PATH="/etc/cdi/nvidia.yaml"
 # shellcheck disable=SC2034
 CONST_NVIDIA_POWER_LIMIT_SERVICE="/etc/systemd/system/nvidia-power-limit.service"
 
-# Check whether any requested NVIDIA setup steps still need to be applied.
+# Check whether all packages required by the NVIDIA driver are installed.
 #
 #   Arguments:
 #     $1 - NVIDIA driver package name.
 #          Required.
-#     $2 - Install container toolkit flag ("true" or "false").
-#          Required.
-#     $3 - Configure container runtime flag ("true" or "false").
-#          Required.
-#     $4 - Optional power limit in watts.
-#          Optional. Default: ""
 #
 #   Return errors:
-#     0 - Setup is already complete (nothing pending).
-#     1 - One or more requested setup steps are not configured yet.
+#     0 - Required driver packages are installed.
+#     1 - Cannot resolve running kernel version or one or more packages are missing.
 # shellcheck disable=SC2329
-function __nvidia_has_pending_setup() {
+function __nvidia_driver_packages_installed() {
     local driver_pkg="$1"
-    local install_ctk="$2"
-    local configure_runtime="$3"
-    local power_limit="${4:-}"
 
     local kernel_ver=""
     if ! kernel_ver="$(get_running_kernel_version)"; then
         return 1
     fi
 
-    if ! check_packages_installed "build-essential" "dkms" "linux-headers-${kernel_ver}" "$driver_pkg" > /dev/null 2>&1; then
+    local -a packages=(
+        "build-essential"
+        "dkms"
+        "linux-headers-${kernel_ver}"
+        "$driver_pkg"
+    )
+
+    if ! check_packages_installed "${packages[@]}" > /dev/null 2>&1; then
         return 1
-    fi
-
-    if str_eq "$install_ctk" "true"; then
-        if ! check_packages_installed "nvidia-container-toolkit" > /dev/null 2>&1; then
-            return 1
-        fi
-    fi
-
-    if str_eq "$configure_runtime" "true"; then
-        if ! is_file_path_exists "$CONST_NVIDIA_CTK_RUNTIME_CONF" || ! is_file_path_exists "$CONST_NVIDIA_CDI_SPEC_PATH"; then
-            return 1
-        fi
-    fi
-
-    if ! str_empty "$power_limit"; then
-        if ! is_file_path_exists "$CONST_NVIDIA_POWER_LIMIT_SERVICE"; then
-            return 1
-        fi
-        if ! grep -q "ExecStart=/usr/bin/nvidia-smi -pl ${power_limit}$" "$CONST_NVIDIA_POWER_LIMIT_SERVICE" 2>/dev/null; then
-            return 1
-        fi
     fi
 
     return 0
@@ -123,12 +100,20 @@ function __nvidia_confirm_bios_prerequisites() {
     echo_warn "====================================================================="
     echo ""
 
-    if ! ask_user "BIOS prerequisites are configured and you want to continue NVIDIA setup?" "$CONST_ASK_VAL"; then
+    local ask_ret_code="0"
+    if ask_user "BIOS prerequisites are configured and you want to continue NVIDIA setup?" "$CONST_ASK_VAL"; then
+        return 0
+    else
+        ask_ret_code="$?"
+    fi
+
+    if num_eq "$ask_ret_code" "1"; then
         echo_error "NVIDIA setup aborted by user until BIOS prerequisites are verified"
         return 1
     fi
 
-    return 0
+    echo_error "Cannot read user answer for NVIDIA BIOS confirmation"
+    return "$ask_ret_code"
 }
 
 # Install kernel headers, build tools, and the specified NVIDIA server driver package.
@@ -287,18 +272,24 @@ function __nvidia_configure_docker_runtime() {
         return 1
     fi
 
+    local old_daemon_conf=""
+    if is_file_path_exists "$CONST_DOCKER_DAEMON_CONF_FILE"; then
+        if ! old_daemon_conf="$(cat "$CONST_DOCKER_DAEMON_CONF_FILE")"; then
+            echo_error "Cannot read '${CONST_DOCKER_DAEMON_CONF_FILE}' before NVIDIA runtime configuration"
+            return 1
+        fi
+    fi
+
     echo_info "Configure NVIDIA runtime for Docker..."
     if ! nvidia-ctk runtime configure --runtime=docker; then
         echo_error "Failed to configure NVIDIA runtime for Docker"
         return 1
     fi
 
-    if is_file_path_exists "$CONST_NVIDIA_CTK_RUNTIME_CONF"; then
-        echo_info "Set no-cgroups = true in '${CONST_NVIDIA_CTK_RUNTIME_CONF}' for restricted/non-root containers..."
-        if ! nvidia-ctk config --in-place --set nvidia-container-runtime.no-cgroups=true; then
-            echo_error "Failed to set no-cgroups=true in '${CONST_NVIDIA_CTK_RUNTIME_CONF}'"
-            return 1
-        fi
+    echo_info "Set no-cgroups = true in '${CONST_NVIDIA_CTK_RUNTIME_CONF}' for restricted/non-root containers..."
+    if ! nvidia-ctk config --config "$CONST_NVIDIA_CTK_RUNTIME_CONF" --in-place --set nvidia-container-cli.no-cgroups=true; then
+        echo_error "Failed to set no-cgroups=true in '${CONST_NVIDIA_CTK_RUNTIME_CONF}'"
+        return 1
     fi
 
     if command -v nvidia-smi > /dev/null 2>&1 && nvidia-smi > /dev/null 2>&1; then
@@ -313,12 +304,10 @@ function __nvidia_configure_docker_runtime() {
             return 1
         fi
     else
-        echo_warn "NVIDIA driver module is not active yet (reboot required before CDI generation)!"
-        echo_warn "After rebooting the host, run: sudo nvidia-ctk cdi generate --output=${CONST_NVIDIA_CDI_SPEC_PATH}"
-        sleep 5
+        echo_warn "NVIDIA driver module is not active yet; skipping CDI generation until after reboot"
     fi
 
-    if ! docker_restart_daemon ""; then
+    if ! docker_restart_daemon "$old_daemon_conf"; then
         echo_error "Failed to restart Docker daemon after NVIDIA runtime configuration"
         return 1
     fi
@@ -340,11 +329,12 @@ function __nvidia_configure_docker_runtime() {
 #     255 - Power limit argument is empty or not a positive integer.
 # shellcheck disable=SC2329
 function __nvidia_configure_power_limit_service() {
-    local power_limit="${1:-}"
+    local power_limit_raw="${1:-}"
     local not_ask="${2:-$CONST_ASK_VAL}"
 
-    if ! power_limit="$(is_number_positive "$power_limit")"; then
-        echo_error "Invalid NVIDIA power limit '${power_limit}'"
+    local power_limit=""
+    if ! power_limit="$(is_number_positive "$power_limit_raw")"; then
+        echo_error "Invalid NVIDIA power limit '${power_limit_raw}'"
         return 255
     fi
 
@@ -391,16 +381,17 @@ EOF
         fi
     fi
 
+    if ! systemctl enable "nvidia-power-limit.service"; then
+        echo_error "Cannot enable nvidia-power-limit.service"
+        return 1
+    fi
+
     if nvidia-smi > /dev/null 2>&1; then
-        if ! systemctl_enable_service "nvidia-power-limit.service"; then
-            echo_error "Cannot enable and start nvidia-power-limit.service"
+        if ! systemctl_restart_service "nvidia-power-limit.service"; then
+            echo_error "Cannot restart nvidia-power-limit.service to apply ${power_limit}W"
             return 1
         fi
     else
-        if ! systemctl enable "nvidia-power-limit.service"; then
-            echo_error "Cannot enable nvidia-power-limit.service"
-            return 1
-        fi
         echo_warn "NVIDIA driver is not loaded yet; nvidia-power-limit.service will apply ${power_limit}W after reboot"
     fi
 
@@ -454,18 +445,18 @@ function phase_nvidia_run() {
     fi
 
     if ! str_empty "$power_limit"; then
-        if ! power_limit="$(is_number_positive "$power_limit")"; then
+        local checked_power_limit=""
+        if ! checked_power_limit="$(is_number_positive "$power_limit")"; then
             echo_error "NVIDIA power limit '${power_limit}' must be a positive integer"
             return 1
         fi
+        power_limit="$checked_power_limit"
     fi
 
-    if ! __nvidia_has_pending_setup "$driver_pkg" "$install_ctk" "$configure_runtime" "$power_limit"; then
+    if ! __nvidia_driver_packages_installed "$driver_pkg"; then
         if ! __nvidia_confirm_bios_prerequisites; then
             return 1
         fi
-    else
-        echo_info "Requested NVIDIA setup components are already present; skipping BIOS confirmation prompt"
     fi
 
     if ! __nvidia_install_driver "$driver_pkg"; then
@@ -497,11 +488,13 @@ function phase_nvidia_run() {
         echo_warn "NVIDIA kernel module is not active yet. Reboot the server first:"
         echo_warn "  sudo reboot"
         echo_warn "After rebooting, run:"
-        echo_warn "  sudo nvidia-ctk cdi generate --output=${CONST_NVIDIA_CDI_SPEC_PATH}"
+        echo_warn "  nvidia-smi"
+        if str_eq "$configure_runtime" "true" && ! is_file_path_exists "$CONST_NVIDIA_CDI_SPEC_PATH"; then
+            echo_warn "  sudo nvidia-ctk cdi generate --output=${CONST_NVIDIA_CDI_SPEC_PATH}"
+        fi
         echo_warn "  nvidia-smi topo -m"
         echo_warn "====================================================================="
         echo ""
-        sleep 5
     else
         echo_info "Current NVIDIA topology:"
         nvidia-smi topo -m || true
