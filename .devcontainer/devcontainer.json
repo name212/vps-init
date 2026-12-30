@@ -1,6 +1,6 @@
 {
   "name": "Bash & Agent Sandbox",
-  "image": "nmit212/dev-container@sha256:b0c6b127467038b17311da0aae9a37428dd56e37efa53e9308ec2598cb7523c6",
+  "image": "nmit212/dev-container@sha256:a258eaf08ea9e94615b367a6acbdcdb1a378c6dbafa340a20ae8ec559a712420",
   "customizations": {
     "vscode": {
       "extensions": [
@@ -17,7 +17,7 @@
     "${localWorkspaceFolder}/.devcontainer/.env"
   ],
   "mounts": [
-    "source=cline-storage,target=/home/vscode/.vscode-server/data/User/globalStorage/saoudrizwan.claude-dev,type=volume"
+    "source=dev-container-cline-storage,target=/home/vscode/.vscode-server/data/User/globalStorage/saoudrizwan.claude-dev,type=volume"
   ],
   "postCreateCommand": "/pre-start.sh"
 }
