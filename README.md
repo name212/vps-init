@@ -2,14 +2,14 @@
 
 Pre-Ansible virtual private server (and VM) initialization CLI built on top of [lib-bash](https://github.com/name212/lib-bash).
 
-Compiles into a single self-contained executable (`sync.sh`) that prepares a fresh Ubuntu/Debian/Alpine host before running Ansible: upgrades packages, creates admin users with `sudo` and SSH keys, hardens `sshd` with automatic timeout-based rollback, configures hostname, Docker, disable `atop`, GitLab Runner, `werf`, and shell aliases.
+Compiles into a single self-contained executable (`sync.sh`) that prepares a fresh Ubuntu/Debian/Alpine host before running Ansible: upgrades packages, creates admin users with `sudo` and SSH keys, hardens `sshd` with automatic timeout-based rollback, configures hostname, Docker, NVIDIA GPU drivers/Container Toolkit, disable `atop`, GitLab Runner, `werf`, and shell aliases.
 
 ## Download
 
 ### Direct script link
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.13.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
+curl -fsSL https://raw.githubusercontent.com/name212/vps-init/refs/tags/v0.14.0/sync.sh > ./sync.sh && chmod 755 ./sync.sh
 ```
 
 ### Add as submodule to your project
@@ -292,6 +292,15 @@ Installs extra OS packages via the system package manager.
 * **Options**:
   * `--install-additional-packages PKGS` (env `INSTALL_ADDITIONAL_PACKAGES`) — comma- or space-separated list of package names.
 * **Disable**: `DISABLE_INSTALL_ADDITIONAL_PACKAGES=true`
+
+### `09` — `nvidia`
+Installs NVIDIA server GPU drivers (`nvidia-driver-570-server` by default) together with `build-essential`, `dkms`, and `linux-headers-$(uname -r)`. Optionally installs `nvidia-container-toolkit`, configures the Docker NVIDIA runtime with `no-cgroups=true` and CDI specs, and configures a persistent GPU power limit via a systemd service.
+* **Options**:
+  * `--nvidia-driver-package PACKAGE` (env `NVIDIA_DRIVER_PACKAGE`) — NVIDIA driver apt package to install (default: `nvidia-driver-570-server`).
+  * `--nvidia-install-container-toolkit` (env `NVIDIA_INSTALL_CONTAINER_TOOLKIT=true`) — Install `nvidia-container-toolkit` and its apt repository.
+  * `--nvidia-configure-container-runtime` (env `NVIDIA_CONFIGURE_CONTAINER_RUNTIME=true`) — Configure Docker runtime for NVIDIA, enable `no-cgroups=true`, and generate CDI specs at `/etc/cdi/nvidia.yaml`. When omitted, existing runtime config is untouched.
+  * `--nvidia-power-limit WATTS` (env `NVIDIA_POWER_LIMIT`) — Configure a systemd service to enable persistence mode and cap GPU TDP (for example `280`).
+* **Disable**: `DISABLE_NVIDIA=true`
 
 ### `10` — `atop`
 Disable atop services.
